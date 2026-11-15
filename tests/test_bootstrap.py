@@ -90,12 +90,12 @@ def test_auto_batch_shrinks_with_image_size():
 
 def test_state_counts_what_trains_and_what_gets_labeled(client):
     pid, cids, ids = _project(client, labeled=5, unlabeled=5)
-    _set(ids[5], status="empty")                                     # background
-    _set(ids[6], status="auto-annotated", model_boxes=1, cid=cids[0])  # unreviewed guess
-    _set(ids[7], status="needs_reannotation", model_boxes=1, cid=cids[0])
+    _set(ids[5], status="approved")                                     # background
+    _set(ids[6], status="auto", model_boxes=1, cid=cids[0])  # unreviewed guess
+    _set(ids[7], status="fix", model_boxes=1, cid=cids[0])
     s = client.get(f"/api/projects/{pid}/bootstrap").json()
     assert (s["labeled"], s["background"]) == (5, 1)
-    assert (s["unannotated"], s["unreviewed"], s["rejected"]) == (2, 1, 1)
+    assert (s["new"], s["unreviewed"], s["rejected"]) == (2, 1, 1)
     assert s["default_model"] == "yolo11n.pt" and s["next_round"] == 1 and s["last"] is None
 
 
@@ -120,7 +120,7 @@ def test_start_refuses_a_model_of_another_task(client, launch):
 
 def test_start_builds_the_training_set_and_launches_the_worker(client, launch):
     pid, cids, ids = _project(client, labeled=5, unlabeled=3)
-    _set(ids[5], status="empty")
+    _set(ids[5], status="approved")
     r = client.post(f"/api/projects/{pid}/bootstrap", json={"conf": 0.3})
     assert r.status_code == 200, r.text
     run = r.json()
@@ -157,8 +157,8 @@ def test_start_builds_the_training_set_and_launches_the_worker(client, launch):
 
 def test_labeling_pass_fills_targets_and_replaces_unreviewed_guesses(client, launch, monkeypatch):
     pid, cids, ids = _project(client, labeled=5, unlabeled=4)
-    _set(ids[7], status="auto-annotated", model_boxes=2, cid=cids[0])   # last round's guess
-    _set(ids[8], status="auto-annotated", model_boxes=1, cid=cids[0])   # new model finds nothing here
+    _set(ids[7], status="auto", model_boxes=2, cid=cids[0])   # last round's guess
+    _set(ids[8], status="auto", model_boxes=1, cid=cids[0])   # new model finds nothing here
     run = client.post(f"/api/projects/{pid}/bootstrap", json={}).json()
 
     def fake_predict(model_name, path, task, conf, iou, device, db):
@@ -187,11 +187,11 @@ def test_labeling_pass_fills_targets_and_replaces_unreviewed_guesses(client, lau
     assert done["to_review"] == 2
 
     ims = {im["id"]: im for im in client.get(f"/api/projects/{pid}/images").json()}
-    assert ims[ids[5]]["status"] == "auto-annotated" and ims[ids[5]]["annotation_count"] == 1
-    assert ims[ids[6]]["status"] == "annotated"                        # the hand label survived
+    assert ims[ids[5]]["status"] == "auto" and ims[ids[5]]["annotation_count"] == 1
+    assert ims[ids[6]]["status"] == "labeled"                        # the hand label survived
     assert ims[ids[7]]["annotation_count"] == 1                        # 2 old guesses → 1 new one
-    assert ims[ids[8]]["status"] == "auto-annotated" and ims[ids[8]]["annotation_count"] == 1   # kept
-    assert ims[ids[0]]["annotation_count"] == 1 and ims[ids[0]]["status"] == "annotated"
+    assert ims[ids[8]]["status"] == "auto" and ims[ids[8]]["annotation_count"] == 1   # kept
+    assert ims[ids[0]]["annotation_count"] == 1 and ims[ids[0]]["status"] == "labeled"
 
     s = client.get(f"/api/projects/{pid}/bootstrap").json()
     assert s["next_round"] == 2 and s["new_since_last"] == 1          # im6 was labeled during the round
@@ -199,7 +199,7 @@ def test_labeling_pass_fills_targets_and_replaces_unreviewed_guesses(client, lau
 
 def test_unreviewed_guesses_are_kept_when_refresh_is_off(client, launch, monkeypatch):
     pid, cids, ids = _project(client, labeled=5, unlabeled=2)
-    _set(ids[6], status="auto-annotated", model_boxes=2, cid=cids[0])
+    _set(ids[6], status="auto", model_boxes=2, cid=cids[0])
     run = client.post(f"/api/projects/{pid}/bootstrap", json={"refresh_unreviewed": False}).json()
     assert run["target_images"] == 1
     monkeypatch.setattr(bootstrap.inference, "predict", lambda *a: [])
@@ -301,12 +301,12 @@ def test_a_hand_label_saved_while_its_image_is_predicted_wins(client, launch, mo
 
     im = next(i for i in client.get(f"/api/projects/{pid}/images").json() if i["id"] == ids[5])
     anns = client.get(f"/api/projects/{pid}/images/{ids[5]}/annotations").json()
-    assert im["status"] == "annotated" and [a["data"] for a in anns] == [BOX]
+    assert im["status"] == "labeled" and [a["data"] for a in anns] == [BOX]
 
 
 def test_accept_refuses_predictions_the_reviewer_did_not_see(client):
     pid, cids, ids = _project(client, labeled=0, unlabeled=1)
-    _set(ids[0], status="auto-annotated", model_boxes=1, cid=cids[0])
+    _set(ids[0], status="auto", model_boxes=1, cid=cids[0])
     shown = [a["id"] for a in client.get(f"/api/projects/{pid}/images/{ids[0]}/annotations").json()]
     _set(ids[0], model_boxes=1, cid=cids[0])                 # a new round added a box meanwhile
     r = client.patch(f"/api/projects/{pid}/images/{ids[0]}", json={"status": "approved", "expect_annotations": shown})
@@ -414,17 +414,17 @@ def test_classify_rounds_respect_min_confidence(client, launch, monkeypatch):
         {"class_name": "dog", "kind": "classification", "data": {}, "confidence": next(confs)}])
     _label(run["id"], _weight(pid))
     ims = {im["id"]: im for im in client.get(f"/api/projects/{pid}/images").json()}
-    assert ims[ids[5]]["status"] == "unannotated" and ims[ids[6]]["status"] == "auto-annotated"
+    assert ims[ids[5]]["status"] == "new" and ims[ids[6]]["status"] == "auto"
 
 
 def test_the_next_round_relabels_rejected_images(client, launch, monkeypatch):
     """Rejected predictions get the newer model's guess (and go back to Review) — boxes a
     person drew on a rejected image are never replaced."""
     pid, cids, ids = _project(client, labeled=5, unlabeled=3)
-    _set(ids[5], status="needs_reannotation", model_boxes=2, cid=cids[0])
+    _set(ids[5], status="fix", model_boxes=2, cid=cids[0])
     db = SessionLocal()
     db.add(Annotation(image_id=ids[6], class_id=cids[0], kind="bbox", data=json.dumps(BOX), source="manual"))
-    db.get(ImageAsset, ids[6]).status = "needs_reannotation"
+    db.get(ImageAsset, ids[6]).status = "fix"
     db.commit()
     db.close()
     assert client.get(f"/api/projects/{pid}/bootstrap").json()["rejected"] == 1
@@ -434,20 +434,20 @@ def test_the_next_round_relabels_rejected_images(client, launch, monkeypatch):
                         lambda *a: [{"class_name": "cat", "kind": "bbox", "data": BOX, "confidence": 0.9}])
     _label(run["id"], _weight(pid))
     ims = {im["id"]: im for im in client.get(f"/api/projects/{pid}/images").json()}
-    assert ims[ids[5]]["status"] == "auto-annotated" and ims[ids[5]]["annotation_count"] == 1
-    assert ims[ids[6]]["status"] == "needs_reannotation" and ims[ids[6]]["annotation_count"] == 1
+    assert ims[ids[5]]["status"] == "auto" and ims[ids[5]]["annotation_count"] == 1
+    assert ims[ids[6]]["status"] == "fix" and ims[ids[6]]["annotation_count"] == 1
 
 
 def test_rejected_images_wait_for_a_person_when_asked(client, launch, monkeypatch):
     pid, cids, ids = _project(client, labeled=5, unlabeled=2)
-    _set(ids[5], status="needs_reannotation", model_boxes=2, cid=cids[0])
+    _set(ids[5], status="fix", model_boxes=2, cid=cids[0])
     run = client.post(f"/api/projects/{pid}/bootstrap", json={"relabel_rejected": False}).json()
     assert run["target_images"] == 1
     monkeypatch.setattr(bootstrap.inference, "predict",
                         lambda *a: [{"class_name": "cat", "kind": "bbox", "data": BOX, "confidence": 0.9}])
     _label(run["id"], _weight(pid))
     im = next(i for i in client.get(f"/api/projects/{pid}/images").json() if i["id"] == ids[5])
-    assert im["status"] == "needs_reannotation" and im["annotation_count"] == 2
+    assert im["status"] == "fix" and im["annotation_count"] == 2
 
 
 def test_a_round_keeps_one_box_per_object(client, launch, monkeypatch):

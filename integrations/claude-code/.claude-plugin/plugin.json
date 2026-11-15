@@ -1,0 +1,6 @@
+{
+  "name": "yaap-agent",
+  "description": "Run annotation workflows on a local YAAP instance",
+  "version": "0.1.0",
+  "author": { "name": "ComputerVisionAIHub" }
+}

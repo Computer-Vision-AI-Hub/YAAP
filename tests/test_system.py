@@ -59,3 +59,16 @@ def test_ui_files_are_revalidated_after_updates(client):
         assert r.headers["cache-control"] == "no-cache"
     etag = client.get("/static/js/editor.js").headers["etag"]
     assert client.get("/static/js/editor.js", headers={"If-None-Match": etag}).status_code == 304
+
+
+def test_the_image_list_and_the_ui_files_are_gzipped_the_rest_is_not(client):
+    from conftest import make_png_bytes
+    pid = client.post("/api/projects", json={"name": "P", "task_type": "detect"}).json()["id"]
+    files = [("files", (f"image_number_{i}.png", make_png_bytes(20, 20, (i * 9, 3, 3)), "image/png")) for i in range(12)]
+    client.post(f"/api/projects/{pid}/images", files=files)
+    gz = {"Accept-Encoding": "gzip"}
+    r = client.get(f"/api/projects/{pid}/images", headers=gz)
+    assert r.headers.get("content-encoding") == "gzip" and len(r.json()) == 12      # decoded by the client as usual
+    assert client.get("/static/js/app.js", headers=gz).headers.get("content-encoding") == "gzip"
+    assert client.get(f"/api/projects/{pid}", headers=gz).headers.get("content-encoding") is None
+    assert client.get("/api/system/device", headers=gz).headers.get("content-encoding") is None   # the API stays plain

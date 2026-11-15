@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from ..config import ALLOWED_IMAGE_EXT
 from ..db import Annotation, ImageAsset, Proposal, get_db
 from ..schemas import ImagePatch
+from ..services import status as status_svc
 from ..services import storage
 from .projects import project_or_404
 
@@ -33,7 +34,16 @@ def serialize_image(im: ImageAsset) -> dict:
             "proposal_count": len(im.proposals),
             "id": im.id, "filename": im.filename, "width": im.width, "height": im.height,
             "status": im.status, "split": im.split,
-            "annotation_count": len(im.annotations)}
+            "annotation_count": len(im.annotations), **_review(im)}
+
+
+def _review(im: ImageAsset) -> dict:
+    try:
+        flags = json.loads(im.review_flags or "[]")
+    except ValueError:
+        flags = []
+    return {"review_priority": im.review_priority or 0.0, "review_flags": flags,
+            "review_note": im.review_note or "", "reviewed_by": im.reviewed_by or ""}
 
 
 @router.get("")
@@ -58,7 +68,8 @@ def list_images(pid: int, status: str = "", db: Session = Depends(get_db)):
     return [{"min_conf": ann.get(im.id, (0, None))[1], "uncertainty": unc.get(im.id),
              "proposal_count": props.get(im.id, 0),
              "id": im.id, "filename": im.filename, "width": im.width, "height": im.height,
-             "status": im.status, "split": im.split, "annotation_count": ann.get(im.id, (0, None))[0]}
+             "status": im.status, "split": im.split, "annotation_count": ann.get(im.id, (0, None))[0],
+             **_review(im)}
             for im in ims]
 
 
@@ -134,11 +145,17 @@ def patch_image(pid: int, iid: int, body: ImagePatch, db: Session = Depends(get_
             raise HTTPException(409, "This image's annotations changed while you were looking — "
                                      "showing the current ones.")
     if body.status is not None:
-        im.status = body.status
-        if body.status == "annotated" and not im.annotations:
-            im.status = "unannotated"     # "labeled" needs labels: un-approving an empty image (annotator-7)
+        try:        # "labeled" without labels becomes "new": un-approving an empty image (annotator-7)
+            status_svc.set_status(im, body.status, "human")
+        except status_svc.StatusError as e:
+            db.rollback()
+            raise HTTPException(422, str(e))
     if body.split is not None:
         im.split = body.split
+    if body.review_note is not None:
+        im.review_note = body.review_note
+    if body.clear_flags:
+        im.review_flags, im.review_priority = "[]", 0.0
     db.commit()
     return serialize_image(im)
 

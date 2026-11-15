@@ -6,6 +6,9 @@ sqlalchemy>=2.0
 pydantic>=2.7
 aiofiles>=23.2
 
+# Agents: the MCP endpoint at /mcp (only served when YAAP_MCP=1). v2 API (MCPServer).
+mcp>=2.3,<3
+
 # Imaging / augmentation
 pillow>=10.3
 opencv-python-headless>=4.9
@@ -17,7 +20,7 @@ pyyaml>=6.0
 torch>=2.2
 torchvision>=0.17
 ultralytics>=8.3.0        
-# SAM 3 text/exemplar prompts ("Find all") load a CLIP text encoder — ultralytics' own fork
+# SAM 3 text/exemplar prompts - CLIP text encoder
 ftfy
 regex
 git+https://github.com/ultralytics/CLIP.git

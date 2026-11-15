@@ -1,0 +1,57 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>paging</title>
+<script src="harness.js"></script>
+<script>
+// Long lists of images are shown 50 at a time: the review grid draws one page, the pager steps through
+// pages, a filter or sort change goes back to page 1, and the number box jumps to any page.
+test(async t => {
+  const PROJECT = { id: 1, name: "P", task_type: "detect", image_count: 120, annotated_count: 0,
+    classes: [{ id: 1, name: "cat", color: "#f00" }] };
+  const IMAGES = Array.from({ length: 120 }, (_, i) => ({ id: i + 1, filename: `${i + 1}.png`, width: 100, height: 100,
+    status: i < 110 ? "approved" : "new", annotation_count: 1, split: "" }));
+  await t.boot({ routes: [
+    ["GET", /\/api\/projects$/, () => []],
+    ["GET", /\/api\/projects\/1$/, () => PROJECT],
+    ["GET", /\/images$/, () => IMAGES.map(x => ({ ...x }))],
+  ] });
+  const q = s => document.querySelector(s), qa = s => [...document.querySelectorAll(s)];
+  const tiles = () => qa("#qcGrid .qc-tile").map(el => +el.dataset.id);
+  const pos = () => q("#qcPagerTop .pager-pos")?.textContent.replace(/\s+/g, " ").trim();
+
+  t.check("a page is 50 images", PAGE_SIZE === 50);
+  t.check("pageCount rounds up and is never 0", pageCount(0) === 1 && pageCount(50) === 1 && pageCount(51) === 2 && pageCount(120) === 3);
+  t.check("pageSlice returns the right 50", pageSlice([...Array(120).keys()], 1)[0] === 50 && pageSlice([...Array(120).keys()], 2).length === 20);
+
+  S.qcFilter = "approved"; S.qcPage = 0;
+  await t.go("#/p/1/images");
+  t.check("the first page draws 50 tiles", tiles().length === 50 && tiles()[0] === 1 && tiles().at(-1) === 50, tiles().length);
+  t.check("the pager says where you are", pos()?.startsWith("1–50 of 110"), pos());
+  t.check("there is a pager above and below the grid", !!q("#qcPagerTop .pager") && !!q("#qcPagerBot .pager"));
+  t.check("Previous is disabled on the first page", q('#qcPagerTop [data-pg="prev"]').disabled);
+
+  q('#qcPagerTop [data-pg="next"]').click(); await t.sleep(80);
+  t.check("Next shows images 51–100", tiles().length === 50 && tiles()[0] === 51, tiles()[0]);
+  t.check("…and the position follows", pos()?.startsWith("51–100 of 110"), pos());
+  q('#qcPagerBot [data-pg="last"]').click(); await t.sleep(80);
+  t.check("Last shows the remaining 10", tiles().length === 10 && tiles()[0] === 101, tiles().length);
+  t.check("Next is disabled on the last page", q('#qcPagerTop [data-pg="next"]').disabled);
+
+  const jump = q("#qcPagerTop [data-pgjump]");
+  jump.value = "2"; jump.dispatchEvent(new Event("change")); await t.sleep(80);
+  t.check("the number box jumps to a page", tiles()[0] === 51, tiles()[0]);
+  const jump2 = q("#qcPagerTop [data-pgjump]");
+  jump2.value = "99"; jump2.dispatchEvent(new Event("change")); await t.sleep(80);
+  t.check("a page past the end goes to the last page", tiles()[0] === 101, tiles()[0]);
+
+  // changing the filter starts again at page 1
+  q('#qcFilters [data-f="new"]').click(); await t.sleep(80);
+  t.check("a filter change goes back to page 1", S.qcPage === 0 && tiles().length === 10);
+  t.check("a short list shows only a count, no page buttons", !q('#qcPagerTop [data-pg]') && q("#qcPagerTop").textContent.includes("10 images"),
+    q("#qcPagerTop").textContent);
+  S.qcFilter = "approved"; S.qcPage = 2;
+  await t.go("#/p/1/images");
+  q("#qcPrio").click(); await t.sleep(80);
+  t.check("switching the sort goes back to page 1", S.qcPage === 0 && tiles().length === 50, S.qcPage);
+});
+</script>

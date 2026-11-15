@@ -64,7 +64,7 @@ def test_replace_existing_still_replaces_when_something_is_found(client, monkeyp
     _label(client, pid, iid, cid)
     client.post(f"/api/projects/{pid}/autolabel", json={"model_name": "yolo11n.pt", "replace_existing": True})
     assert [a["data"] for a in _anns(client, pid, iid)] == [PRED["data"]]
-    assert _image(client, pid, iid)["status"] == "auto-annotated"
+    assert _image(client, pid, iid)["status"] == "auto"
 
 
 # ── editing while a job runs ─────────────────────────────────────────
@@ -78,7 +78,7 @@ def test_autolabel_leaves_an_image_labeled_by_hand_meanwhile(client, monkeypatch
     monkeypatch.setattr(models_router.inference, "predict", predict_while_user_labels)
     jid = client.post(f"/api/projects/{pid}/autolabel", json={"model_name": "yolo11n.pt"}).json()["id"]
     assert "changed by hand meanwhile" in client.get(f"/api/projects/{pid}/autolabel/{jid}").json()["log"]
-    assert _image(client, pid, iid)["status"] == "annotated" and [a["data"] for a in _anns(client, pid, iid)] == [BOX]
+    assert _image(client, pid, iid)["status"] == "labeled" and [a["data"] for a in _anns(client, pid, iid)] == [BOX]
 
 
 def test_autolabel_leaves_an_image_approved_meanwhile(client, monkeypatch):
@@ -107,7 +107,7 @@ def test_find_all_leaves_an_image_labeled_by_hand_meanwhile(client, monkeypatch)
     jid = client.post(f"/api/projects/{pid}/sam/find-all", json={"class_id": cid, "text": "cat"}).json()["id"]
     job = client.get(f"/api/projects/{pid}/autolabel/{jid}").json()
     assert job["annotations_added"] == 0 and "changed by hand meanwhile" in job["log"]
-    assert _image(client, pid, iid)["status"] == "annotated" and len(_anns(client, pid, iid)) == 1
+    assert _image(client, pid, iid)["status"] == "labeled" and len(_anns(client, pid, iid)) == 1
 
 
 # ── closing the tab ──────────────────────────────────────────────────
@@ -232,7 +232,7 @@ def test_autolabel_with_nothing_new_leaves_the_image_alone(client, monkeypatch):
     pid, cat, dog, iid = _two_class_project(client)
     _label(client, pid, iid, cat, A)
     jid = client.post(f"/api/projects/{pid}/autolabel", json={"model_name": "yolo11n.pt"}).json()["id"]
-    assert _image(client, pid, iid)["status"] == "annotated" and len(_anns(client, pid, iid)) == 1
+    assert _image(client, pid, iid)["status"] == "labeled" and len(_anns(client, pid, iid)) == 1
     assert "nothing new" in client.get(f"/api/projects/{pid}/autolabel/{jid}").json()["log"]
 
 
@@ -314,4 +314,4 @@ def test_find_all_adds_a_new_class_to_annotated_images_and_keeps_the_rest(client
     after = _anns(client, pid, iid)
     assert [a for a in after if a["class_id"] == old] == before          # untouched: same id, data, source
     assert [a["data"]["points"] for a in after if a["class_id"] == new] == [circle]
-    assert _image(client, pid, iid)["status"] == "auto-annotated"       # new predictions → back to Review
+    assert _image(client, pid, iid)["status"] == "auto"       # new predictions → back to Review

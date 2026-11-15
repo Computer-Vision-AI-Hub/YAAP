@@ -4,9 +4,7 @@
 #   docker compose --profile cpu up yaap-cpu --build   → CPU fallback
 #
 # The UI binds to 127.0.0.1 only — it is NOT reachable from the network.
-# All data persists in ./data (and ./seg_models) on the host, owned by the
-# UID/GID below rather than root — set these to your `id -u`/`id -g` if they
-# differ from the default 1000/1000 before building.
+# All data persists in ./data (and ./seg_models) on the host
 
 services:
   yaap:
@@ -23,14 +21,16 @@ services:
     volumes:
       - ./data:/app/data
       - ./seg_models:/app/seg_models
-      - ~/.ssh:/home/yaap/.ssh:ro   # SSH training mode (key auth); needs host UID == container UID
+      - ~/.ssh:/home/yaap/.ssh:ro   # SSH training mode (key auth)- needs host UID == container UID
     restart: unless-stopped
     shm_size: "8gb"               # DataLoader workers need shared memory
     environment:
-      # Download these once at first start, then the container can run air-gapped
-      # (yolo26n.pt is what ultralytics' AMP check loads before every GPU training).
+      # Download these once at first start.
       PRELOAD_MODELS: "sam3.pt yolo11n.pt yolo26n.pt"
-      PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"   # less GPU memory fragmentation
+      PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"  
+      # Agents (MCP) — off unless YAAP_MCP=1 is set in the shell or .env: http://127.0.0.1:8811/mcp
+      YAAP_MCP: ${YAAP_MCP:-0}
+      YAAP_MCP_TOKEN: ${YAAP_MCP_TOKEN:-}       # optional bearer token
     deploy:
       resources:
         reservations:
@@ -58,3 +58,5 @@ services:
     restart: unless-stopped
     environment:
       PRELOAD_MODELS: "sam3.pt"
+      YAAP_MCP: ${YAAP_MCP:-0}
+      YAAP_MCP_TOKEN: ${YAAP_MCP_TOKEN:-}

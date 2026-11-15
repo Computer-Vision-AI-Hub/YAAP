@@ -33,7 +33,7 @@ def _import(client, task, label_line):
 def test_roboflow_valid_folder_maps_to_val_split(client):
     ims, _ = _import(client, "segment", SEG_LINE)
     assert sorted(i["split"] for i in ims) == ["train", "val"]
-    assert all(i["status"] == "annotated" for i in ims)
+    assert all(i["status"] == "labeled" for i in ims)
 
 
 def test_polygons_become_boxes_in_detect_project(client):

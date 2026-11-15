@@ -46,6 +46,11 @@ def start(db, project: Project, version: DatasetVersion, req) -> TrainJob:
     if req.mode == "ssh":      # job id is only known after the insert
         params["local_run_dir"] = str(RUNS_DIR / f"job_{job.id}")
         job.params = json.dumps(params)
+    from . import jobs                                  # it also shows in the unified job list
+    jobs.open_job(db, project.id, "train", total=1, ref_table="train_jobs", ref_id=job.id,
+                  params={"model_arch": req.model_arch, "version_id": version.id, "epochs": req.epochs,
+                          "mode": req.mode})
+    db.commit()
     return launch(db, job)
 
 

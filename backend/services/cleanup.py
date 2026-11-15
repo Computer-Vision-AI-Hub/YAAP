@@ -7,7 +7,7 @@ import shutil
 from pathlib import Path
 
 from ..config import MODELS_DIR, RUNS_DIR
-from ..db import AutolabelJob, BootstrapRun, ModelWeight, Project, TrainJob
+from ..db import AutolabelJob, BootstrapRun, Event, Job, ModelWeight, Project, TrainJob
 from . import storage, trainer
 
 
@@ -22,6 +22,8 @@ def delete_project(db, project: Project):
         db.delete(w)
     db.query(AutolabelJob).filter_by(project_id=pid).delete(synchronize_session=False)
     db.query(BootstrapRun).filter_by(project_id=pid).delete(synchronize_session=False)
+    db.query(Job).filter_by(project_id=pid).delete(synchronize_session=False)
+    db.query(Event).filter_by(project_id=pid).delete(synchronize_session=False)
     shutil.rmtree(storage.project_dir(pid), ignore_errors=True)
     db.delete(project)
     db.commit()

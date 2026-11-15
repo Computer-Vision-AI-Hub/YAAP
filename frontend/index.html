@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>YAAP — Yet Another Annotation Platform</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="/static/css/yaap.css">
 <link rel="icon" type="image/png" href="/static/img/favicon.png">
 </head>
@@ -31,16 +31,19 @@
 
 <div class="shell">
   <nav class="rail" id="rail" hidden>
-    <button class="rail-btn" id="homeBtn" title="All projects"><span class="rb-ico">🏠</span>Projects</button>
-    <button class="rail-btn" data-view="upload"   title="Upload (U)"><span class="rb-ico">⬆</span>Upload</button>
-    <button class="rail-btn" data-view="annotate" title="Annotate (A)"><span class="rb-ico">✎</span>Annotate</button>
-    <button class="rail-btn" data-view="review"   title="Project home"><span class="rb-ico">✓</span>Home</button>
-    <button class="rail-btn" data-view="classes"  title="Classes"><span class="rb-ico">▣</span>Classes</button>
-    <button class="rail-btn" data-view="autolabel" title="Model-assisted labeling"><span class="rb-ico">⚛</span>Auto-label</button>
-    <button class="rail-btn" data-view="generate" title="Generate dataset version"><span class="rb-ico">⚙</span>Generate</button>
-    <button class="rail-btn" data-view="versions" title="Versions & export"><span class="rb-ico">⬇</span>Versions</button>
-    <button class="rail-btn" data-view="train"    title="Train with ultralytics"><span class="rb-ico">▶</span>Train</button>
-    <button class="rail-btn" data-view="testmodel" title="Test a model on this version's test images"><span class="rb-ico">🧪</span>Test model</button>
+    <div class="rail-group">Project</div>
+    <button class="rail-btn" id="homeBtn" title="All projects"><span class="rb-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11l8-7 8 7v9H4z"/></svg></span>Projects</button>
+    <button class="rail-btn" data-view="overview" title="Where this project stands and what's next"><span class="rb-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 13a8 8 0 0116 0M12 13l4-4"/></svg></span>Overview</button>
+    <button class="rail-btn" data-view="images" title="Add, browse, filter and open images; import / export datasets"><span class="rb-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v14H4zM4 15l5-4 4 3 3-2 4 3"/></svg></span>Images</button>
+    <button class="rail-btn" data-view="classes" title="Classes, guidelines and agent settings"><span class="rb-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h10"/></svg></span>Classes</button>
+    <div class="rail-group">Label</div>
+    <button class="rail-btn" data-view="annotate" title="Annotate (A)"><span class="rb-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19l1-4L16 5l3 3L9 18z"/></svg></span>Annotate</button>
+    <button class="rail-btn" data-view="autolabel" title="Model-assisted labeling: Bootstrap, models, SAM 3, agent"><span class="rb-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v4M12 17v4M3 12h4M17 12h4M6 6l2.5 2.5M15.5 15.5L18 18"/></svg></span>Auto-label</button>
+    <button class="rail-btn" data-view="review" title="Review queue — what is waiting for your decision"><span class="rb-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></span>Review</button>
+    <div class="rail-group">Ship</div>
+    <button class="rail-btn" data-view="generate" title="Dataset: generate versions, download and export"><span class="rb-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7l8-4 8 4-8 4zM4 12l8 4 8-4M4 17l8 4 8-4"/></svg></span>Dataset</button>
+    <button class="rail-btn" data-view="train" title="Train a model, then test it"><span class="rb-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5l11 7-11 7z"/></svg></span>Train</button>
+    <button class="rail-btn" data-view="activity" title="Jobs and activity — what models, agents and people did"><span class="rb-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg></span>Activity</button>
   </nav>
   <main class="stage" id="stage"><!-- views render here --></main>
 </div>

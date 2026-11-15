@@ -107,22 +107,7 @@ def create_version(pid: int, body: VersionCreate, background: BackgroundTasks,
     return serialize_version(v)
 
 
-def _build_version(pid: int, vid: int):
-    db = SessionLocal()
-    try:
-        p = project_or_404(db, pid)
-        v = db.get(DatasetVersion, vid)
-        stats = exporter.generate(db, p, v)
-        v.stats = json.dumps(stats)
-        v.status = "ready"
-    except Exception as e:
-        v = db.get(DatasetVersion, vid)
-        if v:
-            v.status = "failed"
-            v.stats = json.dumps({"error": str(e)})
-    finally:
-        db.commit()
-        db.close()
+_build_version = exporter.build_version
 
 
 @router.get("/versions/{vid}/download")

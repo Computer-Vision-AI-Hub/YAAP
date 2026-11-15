@@ -33,6 +33,8 @@ test(async t => {
   t.check("Powered by ComputerVisionAIHub credit", document.querySelector(".tm-powered")?.textContent.includes("Powered by ComputerVisionAIHub"));
   t.check("credit shows the CVAIH logo", document.querySelector(".tm-powered img")?.getAttribute("src") === "/static/img/cvaih-logo.png");
 
+  t.check("the page size defaults to 50", document.querySelector("#tmLimit").value === "50", document.querySelector("#tmLimit").value);
+  document.querySelector("#tmLimit").value = "20";
   document.querySelector("#tmGo").click(); await t.sleep(100);
   t.check("sends version, model and limit 20", requests[0]?.version_id === 1 && requests[0]?.limit === 20 && requests[0]?.offset === 0, requests[0]);
   t.check("renders 20 cards", document.querySelectorAll("#tmPreview .al-card").length === 20);

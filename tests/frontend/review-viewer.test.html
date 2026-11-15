@@ -1,0 +1,105 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>review viewer</title>
+<script src="harness.js"></script>
+<script>
+// The review screen's viewer: overlays can be switched off (boxes, labels, one class, everything while H
+// is held), labels keep their on-screen size when zooming, a selected box can be removed, and ←/→ step
+// through the queue without deciding.
+test(async t => {
+  const PROJECT = { id: 1, name: "P", task_type: "detect", image_count: 3, annotated_count: 3,
+    classes: [{ id: 1, name: "cat", color: "#f00" }, { id: 2, name: "dog", color: "#0f0" }] };
+  const IMAGES = [1, 2, 3].map(id => ({ id, filename: `${id}.png`, status: "auto", width: 800, height: 600,
+    annotation_count: 3, split: "", review_flags: id === 1 ? ["missing_class"] : [], review_note: id === 1 ? "missing dog" : "" }));
+  let anns = [
+    { id: 11, uid: "a", class_id: 1, kind: "bbox", data: { x: 100, y: 100, w: 400, h: 300 }, source: "model", confidence: 0.9 },
+    { id: 12, uid: "b", class_id: 2, kind: "bbox", data: { x: 150, y: 150, w: 50, h: 40 }, source: "model", confidence: 0.5 },
+    { id: 13, uid: "c", class_id: 2, kind: "bbox", data: { x: 600, y: 400, w: 60, h: 60 }, source: "manual", confidence: 1 },
+  ];
+  const patches = [], puts = [];
+  await t.boot({ routes: [
+    ["GET", /\/api\/projects$/, () => []],
+    ["GET", /\/api\/projects\/1$/, () => PROJECT],
+    ["GET", /\/images$/, () => IMAGES.map(x => ({ ...x }))],
+    ["GET", /\/images\/\d+\/annotations$/, () => anns.map(a => ({ ...a }))],
+    ["PUT", /\/images\/\d+\/annotations$/, (url, body) => {
+      puts.push(body);
+      anns = anns.filter(a => body.annotations.some(b => b.uid === a.uid));
+      return { annotations: anns, status: "labeled", dropped_unknown_class: 0 };
+    }],
+    ["PATCH", /\/images\/(\d+)$/, (url, body) => { patches.push(body); return { ...IMAGES[0], status: body.status }; }],
+  ] });
+  try { localStorage.removeItem("yaap.reviewView"); } catch (_) {}
+  const q = s => document.querySelector(s), qa = s => [...document.querySelectorAll(s)];
+  const shown = s => qa(s).some(el => getComputedStyle(el).display !== "none");
+  const key = (k, type = "keydown") => document.body.dispatchEvent(new KeyboardEvent(type, { key: k, bubbles: true }));
+
+  await t.go("#/p/1/images");
+  startQuickReview(null, "review"); await t.sleep(250);
+  const frame = q(".qr-frame");
+  t.check("the image fills the stage", frame.getBoundingClientRect().width > q("#stage").getBoundingClientRect().width * 0.95,
+    frame.getBoundingClientRect().width);
+  t.check("all three annotations are drawn", qa("#qrAnns .ann").length === 3);
+  t.check("the agent's note is shown on the image", q(".qr-note")?.textContent.includes("missing dog"));
+  t.check("small boxes are drawn above big ones", qa("#qrAnns .ann")[0].dataset.ann === "11");
+
+  // ── overlays off and on
+  key("l");
+  t.check("L hides the labels", !shown("#qrAnns .ann-label") && shown("#qrAnns .ann-box"));
+  key("b");
+  t.check("B hides the boxes too — the bare image", !shown("#qrAnns .ann-box"));
+  key("b"); key("l");
+  t.check("…and both come back", shown("#qrAnns .ann-box") && shown("#qrAnns .ann-label"));
+  key("h");
+  t.check("holding H hides everything", getComputedStyle(q("#qrAnns")).display === "none");
+  key("h", "keyup");
+  t.check("releasing H brings it back", getComputedStyle(q("#qrAnns")).display !== "none");
+  q('#qrClasses [data-c="2"]').click();
+  t.check("a class chip hides that class only", qa("#qrAnns .ann").length === 1 && qa("#qrAnns .ann")[0].dataset.ann === "11");
+  q('#qrClasses [data-c="2"]').click();
+  t.check("…and shows it again", qa("#qrAnns .ann").length === 3);
+  q("#qrFill").value = "0"; q("#qrFill").dispatchEvent(new Event("input"));
+  t.check("Fill 0 leaves only outlines", getComputedStyle(q("#qrAnns .ann-box rect")).fillOpacity === "0");
+
+  // ── labels keep their size on screen when zooming
+  const onScreen = () => q("#qrAnns .ann-label text").getBoundingClientRect().height;
+  const h0 = onScreen();
+  q("#qrZoomIn").click(); q("#qrZoomIn").click(); q("#qrZoomIn").click(); await t.sleep(80);
+  t.check("zoom level is shown", parseInt(q("#qrZoomLevel").textContent) > 150, q("#qrZoomLevel").textContent);
+  t.check("label size on screen is the same after zooming in", Math.abs(onScreen() - h0) < 1.5, [h0, onScreen()]);
+  q("#qrLabelPx").value = "20"; q("#qrLabelPx").dispatchEvent(new Event("input"));
+  t.check("the label-size slider makes labels bigger", onScreen() > h0 * 1.3, [h0, onScreen()]);
+  key("f"); await t.sleep(60);
+  t.check("F fits the image again", q("#qrZoomLevel").textContent === "100%");
+
+  // ── select a box and remove it
+  t.check("Remove is disabled with nothing selected", q("#qrDelete").disabled);
+  const r = q('#qrAnns [data-ann="12"] rect').getBoundingClientRect();
+  const at = { clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, button: 0, bubbles: true };
+  q('#qrAnns [data-ann="12"] rect').dispatchEvent(new PointerEvent("pointerdown", at));
+  frame.dispatchEvent(new PointerEvent("pointerup", at));
+  t.check("clicking a box selects it", q("#qrAnns .ann.sel")?.dataset.ann === "12" && !q("#qrDelete").disabled);
+  key("Delete"); await t.sleep(120);
+  t.check("Del removes just that box", puts.length === 1 && puts[0].annotations.map(a => a.uid).join() === "a,c", puts);
+  t.check("…guarded against changes made elsewhere", puts[0].expect_ids.join() === "11,12,13", puts[0].expect_ids);
+  t.check("the count follows", q("#qrCount").textContent.startsWith("2 "), q("#qrCount").textContent);
+
+  // ── stepping without deciding, then deciding approves what is on screen
+  key("ArrowRight"); await t.sleep(150);
+  t.check("→ moves on without a decision", q("#stage .sub").textContent.includes("2.png") && patches.length === 0);
+  key("ArrowLeft"); await t.sleep(150);
+  t.check("← goes back", q("#stage .sub").textContent.includes("1.png"));
+  key("a"); await t.sleep(150);
+  t.check("A approves exactly the annotations shown", patches.length === 1 && patches[0].status === "approved"
+    && patches[0].expect_annotations.join() === "11,13", patches);
+  t.check("the settings are remembered", JSON.parse(localStorage.getItem("yaap.reviewView")).fill === 0);
+
+  // ── the grid: full width, adjustable tiles
+  S.qcFilter = "auto";
+  await t.go("#/p/1/images");
+  q("#qcTile").value = "300"; q("#qcTile").dispatchEvent(new Event("input"));
+  t.check("the grid's size slider enlarges the tiles", q(".qc-tile").getBoundingClientRect().width >= 300,
+    q(".qc-tile").getBoundingClientRect().width);
+  try { localStorage.removeItem("yaap.reviewView"); localStorage.removeItem("yaap.qcTile"); } catch (_) {}
+});
+</script>

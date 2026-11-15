@@ -125,7 +125,7 @@ def test_ranking_scores_unreviewed_predictions_too(client, monkeypatch):
     pid, (car, _) = _project(client)
     ids = [_upload(client, pid, f"{n}.png")["created"][0]["id"] for n in "abc"]
     _put(client, pid, ids[1], [{"class_id": car, "kind": "bbox", "data": BOX, "source": "model"}])
-    client.patch(f"/api/projects/{pid}/images/{ids[1]}", json={"status": "auto-annotated"})
+    client.patch(f"/api/projects/{pid}/images/{ids[1]}", json={"status": "auto"})
     _put(client, pid, ids[2], [{"class_id": car, "kind": "bbox", "data": BOX}])           # checked by a person
     job = client.post(f"/api/projects/{pid}/active-learning/score", json={"model_name": "yolo11n.pt"}).json()
     assert job["total"] == 2
@@ -135,7 +135,7 @@ def test_ranking_scores_unreviewed_predictions_too(client, monkeypatch):
 def test_bootstrap_does_not_replace_other_tools_predictions_by_default():
     from backend.db import Annotation, ImageAsset
     from backend.services import bootstrap
-    im = ImageAsset(status="auto-annotated", filename="x.png")
+    im = ImageAsset(status="auto", filename="x.png")
     im.annotations = [Annotation(source="model", origin="sam", kind="bbox", class_id=1)]
     assert not bootstrap.is_target(im, True, True)
     assert bootstrap.is_target(im, True, True, other_tools=True)
@@ -149,7 +149,7 @@ def test_bootstrap_card_counts_other_tools_predictions(client):
     pid, (car, _) = _project(client)
     iid = _upload(client, pid)["created"][0]["id"]
     _put(client, pid, iid, [{"class_id": car, "kind": "bbox", "data": BOX, "source": "model", "origin": "sam"}])
-    client.patch(f"/api/projects/{pid}/images/{iid}", json={"status": "auto-annotated"})
+    client.patch(f"/api/projects/{pid}/images/{iid}", json={"status": "auto"})
     st = client.get(f"/api/projects/{pid}/bootstrap").json()
     assert st["unreviewed"] == 0 and st["other_unreviewed"] == 1
 
@@ -202,8 +202,8 @@ def test_unapproving_an_empty_image_returns_it_to_unannotated(client):
     pid, _ = _project(client)
     iid = _upload(client, pid)["created"][0]["id"]
     client.patch(f"/api/projects/{pid}/images/{iid}", json={"status": "approved"})
-    r = client.patch(f"/api/projects/{pid}/images/{iid}", json={"status": "annotated"})
-    assert r.json()["status"] == "unannotated"
+    r = client.patch(f"/api/projects/{pid}/images/{iid}", json={"status": "labeled"})
+    assert r.json()["status"] == "new"
 
 
 # ── platform-2: one broken annotation no longer drops its image from a version silently ──
@@ -341,7 +341,7 @@ def test_test_model_uses_the_versions_own_test_split(client, monkeypatch):
     client.post(f"/api/projects/{pid}/versions", json={"name": "v", "splits": {"train": 0.5, "val": 0.2, "test": 0.3}})
     v = client.get(f"/api/projects/{pid}/versions").json()[0]
     test_ids = sorted(v["stats"]["split_ids"]["test"])
-    client.patch(f"/api/projects/{pid}/images/{ids[0]}", json={"status": "annotated"})   # the project moves on
+    client.patch(f"/api/projects/{pid}/images/{ids[0]}", json={"status": "labeled"})   # the project moves on
     r = client.post(f"/api/projects/{pid}/test-model", json={"version_id": v["id"], "model_name": "yolo11n.pt"})
     assert r.status_code == 200, r.text
     assert sorted(x["id"] for x in r.json()["images"]) == test_ids

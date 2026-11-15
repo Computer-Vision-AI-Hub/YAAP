@@ -93,7 +93,7 @@ def import_zip(db, project: Project, raw: bytes, palette: list[str], default_spl
             cname = Path(n).parent.name
             cls = _get_or_create_class(db, project, by_name, cname, palette)
             db.add(Annotation(image_id=im.id, class_id=cls.id, kind="classification", data="{}"))
-            im.status = "annotated"
+            im.status = "labeled"
         else:
             lbl = _label_for(n, label_files, labels_by_stem)
             n_anns = 0
@@ -134,7 +134,7 @@ def import_zip(db, project: Project, raw: bytes, palette: list[str], default_spl
                         kind = "polygon"
                     db.add(Annotation(image_id=im.id, class_id=cls.id, kind=kind, data=json.dumps(data)))
                     n_anns += 1
-            im.status = "annotated" if n_anns else "unannotated"
+            im.status = "labeled" if n_anns else "new"
         created += 1
         db.commit()
 
@@ -202,7 +202,8 @@ def merge_project(db, target: Project, source: Project, palette: list[str], defa
                 continue
             cls = _get_or_create_class(db, target, by_name, cname, palette)
             db.add(Annotation(image_id=new_im.id, class_id=cls.id, kind=a.kind,
-                              data=a.data, source=a.source, confidence=a.confidence, origin=a.origin or ""))
+                              data=a.data, source=a.source, confidence=a.confidence, origin=a.origin or "",
+                              source_model=a.source_model or "", source_agent=a.source_agent or ""))
         created += 1
         db.commit()
 

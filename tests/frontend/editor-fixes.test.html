@@ -10,7 +10,7 @@ test(async t => {
   const classes = Array.from({ length: 10 }, (_, i) => ({ id: i + 1, name: `c${i + 1}`, color: "#f00" }));
   const PROJECT = { id: 1, name: "P", task_type: "detect", image_count: 3, annotated_count: 0, classes };
   const IMAGES = [1, 2, 3].map(id => ({ id, filename: `i${id}.png`, width: 100, height: 100,
-    status: "unannotated", annotation_count: 0, split: "" }));
+    status: "new", annotation_count: 0, split: "" }));
   const server = { 1: [], 2: [], 3: [] };      // what the mock server holds per image
   let nextId = 100, putMode = "ok", putDelay = 0, samDelay = 0, imagesDelay = 0;
   const puts = [], samBodies = [];
@@ -28,11 +28,11 @@ test(async t => {
       if (body.expect_ids && body.expect_ids.slice().sort().join() !== ids)
         return { __status: 409, detail: "changed elsewhere" };
       server[iid] = body.annotations.map(a => ({ ...a, id: nextId++ }));
-      return { annotations: server[iid], status: server[iid].length ? "annotated" : "unannotated", dropped_unknown_class: 0 };
+      return { annotations: server[iid], status: server[iid].length ? "labeled" : "new", dropped_unknown_class: 0 };
     }],
     ["PATCH", /\/images\/(\d+)$/, (url, body) => {
       const iid = +url.match(/images\/(\d+)$/)[1];
-      const status = body.status === "annotated" && !server[iid].length ? "unannotated" : body.status;
+      const status = body.status === "labeled" && !server[iid].length ? "new" : body.status;
       return { ...IMAGES.find(x => x.id === iid), status };
     }],
     ["POST", /\/images\/\d+\/sam$/, async (url, body) => { samBodies.push(body); await t.sleep(samDelay); return { results: [
@@ -188,21 +188,21 @@ test(async t => {
   ap.click(); ap.click(); await t.sleep(100);           // the second click is ignored while the first runs
   t.check("double-click on Approve: one request, approved", S.images[1].status === "approved", S.images[1].status);
   ap.click(); await t.sleep(100);
-  t.check("clearing the approval of an empty image → unannotated", S.images[1].status === "unannotated", S.images[1].status);
+  t.check("clearing the approval of an empty image → unannotated", S.images[1].status === "new", S.images[1].status);
 
   // ── annotator-15: a view whose data arrives late doesn't paint over the view the user went to
   imagesDelay = 300;
-  location.hash = "#/p/1/review"; await t.sleep(50);
+  location.hash = "#/p/1/images"; await t.sleep(50);
   location.hash = "#/p/1/classes"; await t.sleep(600);
   imagesDelay = 0;
   t.check("late Review data doesn't replace Classes", /Classes/.test(document.querySelector("#stage h1")?.textContent || ""),
     document.querySelector("#stage h1")?.textContent);
 
   // ── annotator-23: the empty annotator goes back to the project Home
-  S.annotateScope = "needs_reannotation"; await t.go("#/p/1/classes", 50); await t.go("#/p/1/annotate", 250);
-  const back = [...document.querySelectorAll("#stage button")].find(b => /Return to Home/.test(b.textContent));
+  S.annotateScope = "fix"; await t.go("#/p/1/classes", 50); await t.go("#/p/1/annotate", 250);
+  const back = [...document.querySelectorAll("#stage button")].find(b => /Return to Overview/.test(b.textContent));
   back?.click(); await t.sleep(100);
-  t.check("Return to Home → project Home", location.hash === "#/p/1/review", location.hash);
+  t.check("Return to Overview → project Overview", location.hash === "#/p/1/overview", location.hash);
 
   // ── classification projects: the editor opens (it crashed on the missing ↶ button), clicks and keys tag
   PROJECT.task_type = "classify";

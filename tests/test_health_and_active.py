@@ -122,7 +122,7 @@ def test_find_all_job_saves_model_annotations_for_review(client, monkeypatch):
     assert job["status"] == "done" and job["total"] == 1       # i2 already annotated → skipped
     assert job["annotations_added"] == 2
     ims = {i["id"]: i for i in client.get(f"/api/projects/{pid}/images").json()}
-    assert ims[i1]["status"] == "auto-annotated" and ims[i1]["min_conf"] == 0.6
+    assert ims[i1]["status"] == "auto" and ims[i1]["min_conf"] == 0.6
     assert ims[i2]["annotation_count"] == 1
 
 
@@ -246,7 +246,7 @@ def test_generic_find_all_stores_proposals_not_annotations(client, monkeypatch):
     assert job["status"] == "done" and seen["p"] == ["component", "part"]
 
     ims = {i["id"]: i for i in client.get(f"/api/projects/{pid}/images").json()}
-    assert ims[i1]["proposal_count"] == 2 and ims[i1]["annotation_count"] == 0 and ims[i1]["status"] == "unannotated"
+    assert ims[i1]["proposal_count"] == 2 and ims[i1]["annotation_count"] == 0 and ims[i1]["status"] == "new"
     assert ims[i2]["proposal_count"] == 1                      # the one already annotated is skipped
     props = client.get(f"/api/projects/{pid}/images/{i1}/proposals").json()
     assert props[0]["score"] == 0.8 and len(props[0]["polygon"]) == 4 and props[0]["bbox"]["w"] == 10

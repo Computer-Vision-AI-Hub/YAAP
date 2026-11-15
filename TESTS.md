@@ -2,10 +2,10 @@
 
 YAAP has two test suites:
 
-| Suite | Where | Size | Runs in | Status (2026-11-08) |
+| Suite | Where | Size | Runs in | Status (2026-11-14) |
 |---|---|---|---|---|
-| **Backend** (API + services) | `tests/test_*.py` | 172 tests in 15 files | pytest | all pass |
-| **Frontend** (UI views) | `tests/frontend/*.test.html` | 139 checks in 6 files | headless Chrome | all pass |
+| **Backend** (API + services) | `tests/test_*.py` | 261 tests in 19 files | pytest | all pass |
+| **Frontend** (UI views) | `tests/frontend/*.test.html` | 211 checks in 9 files | headless Chrome | all pass |
 
 Neither suite needs a GPU, model weights, an SSH host or your real `data/` folder.
 
@@ -125,13 +125,13 @@ def test_autolabel_never_adds_classes_unless_asked(client, monkeypatch):
 
 | Test | Checks |
 |---|---|
-| `test_upload_creates_image_with_dimensions` | Uploading a 64×48 PNG stores width/height, status `unannotated`, nothing skipped. |
+| `test_upload_creates_image_with_dimensions` | Uploading a 64×48 PNG stores width/height, status `new`, nothing skipped. |
 | `test_upload_skips_disallowed_extension` | A `.txt` upload is listed in `skipped`; nothing is created. |
 | `test_upload_dedupes_filename_collisions` | Uploading `a.png` twice stores two different filenames. |
 | `test_list_images_filters_by_status` | `GET /images?status=approved` returns only approved images. |
 | `test_delete_image` | After delete, the image file endpoint gives 404. |
-| `test_replace_annotations_sets_status_annotated` | `PUT /annotations` saves the box exactly and flips the image to `annotated`. |
-| `test_replace_annotations_with_empty_list_reverts_to_unannotated` | Saving an empty list puts the image back to `unannotated`. |
+| `test_replace_annotations_sets_status_annotated` | `PUT /annotations` saves the box exactly and flips the image to `labeled`. |
+| `test_replace_annotations_with_empty_list_reverts_to_unannotated` | Saving an empty list puts the image back to `new`. |
 | `test_replace_annotations_rejects_unknown_class` | A box of a class that isn't in the project (deleted meanwhile) is dropped and reported (`dropped_unknown_class`); the rest is saved. |
 
 ### `test_import.py` — Roboflow-style YOLO zip import (3)
@@ -141,7 +141,7 @@ uploads it.
 
 | Test | Checks |
 |---|---|
-| `test_roboflow_valid_folder_maps_to_val_split` | Roboflow's `valid/` folder becomes YAAP's `val` split; imported images are `annotated`. |
+| `test_roboflow_valid_folder_maps_to_val_split` | Roboflow's `valid/` folder becomes YAAP's `val` split; imported images are `labeled`. |
 | `test_polygons_become_boxes_in_detect_project` | A polygon label imported into a **detect** project becomes its bounding box (pixel values checked). |
 | `test_boxes_become_rectangles_in_segment_project` | A box label imported into a **segment** project becomes a 4-point polygon. |
 
@@ -188,8 +188,8 @@ How: `inference.predict` is faked to return one "cat" box; the project has a cla
 
 | Test | Checks |
 |---|---|
-| `test_autolabel_runs_as_job_and_leaves_status_auto_annotated` | The job finishes (processed = total = 1, 1 annotation, a log line) and the image becomes `auto-annotated` — not `review`, so it still passes the approval step. |
-| `test_clearing_annotations_resets_status_to_unannotated` | Erasing an auto-labeled image's annotations (the 🗑 button) puts it back to `unannotated`. |
+| `test_autolabel_runs_as_job_and_leaves_status_auto_annotated` | The job finishes (processed = total = 1, 1 annotation, a log line) and the image becomes `auto` — not `review`, so it still passes the approval step. |
+| `test_clearing_annotations_resets_status_to_unannotated` | Erasing an auto-labeled image's annotations (the 🗑 button) puts it back to `new`. |
 | `test_autolabel_preview_lists_only_this_jobs_images` | The preview endpoint returns exactly this job's images with their model annotations. |
 | `test_approving_preview_image_moves_it_to_review` | "Approve → To review" (PATCH status `review`) works. |
 | `test_autolabel_with_no_images_returns_400` | A project with no images gives 400. |
@@ -228,7 +228,7 @@ How: the SAM model loader is replaced by a fake that records exactly what SAM wo
 | Test | Checks |
 |---|---|
 | `test_exemplar_prompt_returns_all_matches` | A box "exemplar" prompt in the editor returns every match; the box and min score reach `sam.predict_all`. |
-| `test_find_all_job_saves_model_annotations_for_review` | Dataset-wide find-all by class: the already-annotated image is skipped, the other gets 2 model annotations, status `auto-annotated`, `min_conf` 0.6. |
+| `test_find_all_job_saves_model_annotations_for_review` | Dataset-wide find-all by class: the already-annotated image is skipped, the other gets 2 model annotations, status `auto`, `min_conf` 0.6. |
 | `test_find_all_refused_for_classification` | Classification projects give 400. |
 | `test_find_all_several_classes_in_one_job` | Two ticked classes run in one job (phrases sent once, in order); an object found by both phrases is kept once — the higher score wins. |
 | `test_find_all_needs_at_least_one_target` | An empty request gives 400. |
@@ -296,8 +296,8 @@ moment where a job and a human touch the same image. Idle-shutdown tests insert 
 |---|---|
 | `test_replace_existing_keeps_an_approved_image_when_nothing_is_found` | "Replace existing" + the model finds nothing → the approved image keeps its boxes and stays `approved` (the log says "existing annotations kept"). |
 | `test_replace_existing_ignores_predictions_of_unknown_classes` | A prediction of a class the project doesn't have is no replacement either — the boxes stay. |
-| `test_replace_existing_still_replaces_when_something_is_found` | With a real prediction the old boxes are replaced and the image goes to `auto-annotated`. |
-| `test_autolabel_leaves_an_image_labeled_by_hand_meanwhile` | You save a label while auto-label runs on that image → your label stays, nothing added, image `annotated`. |
+| `test_replace_existing_still_replaces_when_something_is_found` | With a real prediction the old boxes are replaced and the image goes to `auto`. |
+| `test_autolabel_leaves_an_image_labeled_by_hand_meanwhile` | You save a label while auto-label runs on that image → your label stays, nothing added, image `labeled`. |
 | `test_autolabel_leaves_an_image_approved_meanwhile` | You approve the image while auto-label (with replace) runs on it → it stays `approved` with its boxes. |
 | `test_find_all_leaves_an_image_labeled_by_hand_meanwhile` | Same for SAM "Find all by concept". |
 | `test_closing_the_tab_during_a_job_defers_the_shutdown_until_it_ends` | Closing the tab during a job → no shutdown yet (`.leave_pending`); when the job ends → shutdown armed (`.leave_at`). |
@@ -349,7 +349,7 @@ database.
 | `test_a_round_keeps_one_box_per_object` | Two predictions of one object (same class, slightly shifted) → one box. |
 | `test_a_segment_round_saves_outlines` | A segment round uses `yolo11n-seg.pt` and saves both outlines of two objects that share one box. |
 | `test_state_warns_about_classes_with_few_examples` | The card's state lists classes with fewer than 5 labeled objects. |
-| `test_a_hand_label_saved_while_its_image_is_predicted_wins` | The user saves a label (made with SAM, so stored as source `model`) **while the model is predicting that same image** → the user's label survives and the image stays `annotated`. |
+| `test_a_hand_label_saved_while_its_image_is_predicted_wins` | The user saves a label (made with SAM, so stored as source `model`) **while the model is predicting that same image** → the user's label survives and the image stays `labeled`. |
 | `test_one_unreadable_image_does_not_end_the_round` | An unexpected error on one image → that image is skipped, the rest are labeled, the round ends `done`. |
 | `test_a_round_where_every_image_fails_is_reported_failed` | If every image fails, the round ends `failed` with the first error in the message. |
 | `test_classes_renamed_mid_round_still_map` | A class renamed while the round runs still receives its predictions. |
@@ -367,6 +367,54 @@ database.
 | `test_a_recycled_pid_is_not_taken_for_the_worker` | After a container restart a stored process id can belong to something else — here the test process itself. It is not trusted as the worker, so the round is marked `failed`. |
 | `test_leaving_is_not_blocked_by_a_round_whose_worker_died` | A round whose worker died doesn't block the idle shutdown forever. |
 
+### `test_agent_foundations.py` — annotation history, statuses by actor, jobs, rollback (35)
+
+| Group | What is checked |
+|---|---|
+| Ids and uids | a save keeps the ids and uids of annotations that did not change; a client that sends no uids causes no churn; the answer is in the order sent |
+| History | create / update / delete each leave a revision and restore brings it back; autosaves of one drag are one revision; an image can be put back to a moment; deleting a class keeps history but it can't be restored; old annotations get a uid and their first change is recorded |
+| Provenance | the browser can't claim to be an agent; a SAM shape from the editor stays a model shape; a person editing a prediction takes it over but the model stays on record |
+| Status rules | an unknown status is refused; what an agent may do to a status (10 cases); an agent approves only where the project allows it; agent `empty` needs an empty image and jobs only mark their output |
+| Settings | safe defaults; nonsense is refused; class guidelines are stored |
+| Jobs | an auto-label run is a job with scope and events; rolling it back removes what it added and resets statuses; rollback restores what *replace existing* deleted, spares a person's boxes, and keeps what a person changed afterwards; a cancelled job reports how far it got; class map / thresholds / sample; jobs cut off by a restart are interrupted; an agent at work keeps YAAP alive; deleting a project removes its jobs, events and history |
+
+### `test_mcp.py` — the agent tools and the MCP endpoint (27; 5 need the MCP SDK)
+
+Tools exist only as far as promised (nothing destructive or path-taking) · every answer has the same envelope · ids from
+another project are refused · lists carry summaries, not geometry, and page · an agent job maps classes, never creates
+classes, is recorded as the agent's, needs its scope confirmed above 100, and by default touches only unlabeled images ·
+a sample run and a retried call · an agent rolls back its own job but not a person's · agent edits are the agent's and
+leave history, a person's annotation is protected, edits are validated before any is applied · an agent can't approve
+under default settings, a verdict on several images is all-or-nothing · validation flags and orders the queue ·
+health, guidelines · pictures are capped and come with a legend, visual access can be limited or switched off ·
+versions ship only reviewed work · a tool call counts as presence · over real HTTP: MCP is off unless enabled, lists the
+tools and calls one, render tools answer with an image, foreign hosts and origins are refused, the token is checked,
+resources and prompts are served.
+
+### `test_agent_loop.py` — prompt scoring, find-all, Bootstrap through the agent, feedback (13)
+
+Prompts are scored against what a person labeled · a class no phrase finds is reported uncovered · scoring needs labeled
+images, real classes and phrases · a retried scoring call runs once · a running scoring job keeps YAAP awake ·
+find-all uses saved prompts and never touches labeled images · find-all asks for scope confirmation and can be rolled
+back · a job's output is handed on only after a sample check · Bootstrap learns from agent-checked images only if the
+project says so, needs enough labeled images · an agent can't change the policy · feedback counts what people changed
+in machine output (exact counts: kept, adjusted, other class, deleted, rejected, missed) · remarks are stored and
+incremental.
+
+### `test_auto_workflow.py` — class rules, rule check, fill_missing, coverage (12)
+
+| Test | What is checked |
+|---|---|
+| rules | learned from labeled images (count, required, inside); need five images; hand edits are validated (bad class id, bad range, unknown key) |
+| `test_check_removes_strays_and_routes_every_image` | a box outside the board is removed (a person's box and an approved image are never touched); a missing class or too many boxes → `fix` with the reason; clean → `review` with "Not visually checked"; rechecking is stable; the removal is in the history |
+| `test_check_by_job_and_scope_confirmation` | selecting by job, an unknown image id, and the confirmation above the threshold |
+| `test_fill_missing_adds_the_class_checks_and_routes` | trains on people's images only (machine-labeled ones ignored even with `bootstrap_uses_reviewed`), holds some out, scores, adds the class, checks and routes; existing SAM boxes keep their ids; an approved image is untouched; provenance of the added boxes; rollback removes them and resets statuses |
+| `test_fill_skips_a_class_that_scores_badly…` | a class under the held-out F1 threshold is reported "not added" and nothing is written |
+| `test_fill_trains_on_people_only…` | `holdout=false`; fewer than 10 labeled images → no hold-out; nothing to fill → refused |
+| `test_fill_needs_a_class_to_fill…` | every class has prompts → refused with a hint; unknown class; bad mode; relabel mode points to `fill_missing` |
+| coverage | stage per state (label examples → score prompts → find-all → label missing → fill → …); never "done" while images have no labels; a failed scoring run doesn't count as scored |
+| tools | the three new tools are registered with the right permissions |
+
 ### `test_bugfixes.py` — regressions from the VisDrone end-to-end test (35)
 
 One test per bug report of the 2026-11-08 test run (`~/yaap-visdrone-test/2026-11-08/report/bugs/`).
@@ -383,7 +431,7 @@ One test per bug report of the 2026-11-08 test run (`~/yaap-visdrone-test/2026-1
 | `test_class_rename_to_existing_name_is_refused` / `test_new_class_after_a_delete_gets_a_fresh_index` | Duplicate class names → 409; a new class after a delete gets max index + 1 (platform-9/10). |
 | `test_annotation_put_refuses_broken_geometry` (5 cases) | bbox without x/y/w/h, w ≤ 0 or h ≤ 0, a 2-point polygon, points that aren't pairs → 422 (platform-3). |
 | `test_annotation_put_with_stale_ids_is_refused` | A PUT whose `expect_ids` don't match the image any more → 409, nothing deleted (annotator-6/13). |
-| `test_unapproving_an_empty_image_returns_it_to_unannotated` | `annotated` on an image with no annotations becomes `unannotated` (annotator-7). |
+| `test_unapproving_an_empty_image_returns_it_to_unannotated` | `labeled` on an image with no annotations becomes `new` (annotator-7). |
 | `test_version_keeps_an_image_with_one_broken_annotation` | A broken stored box is left out and listed, the image is still exported; `data.yaml` has no `path`; `split_ids` recorded (platform-2/14/16). |
 | `test_raw_exports_dont_share_a_folder_and_same_stems_keep_their_labels` | Two raw exports use separate folders (removed afterwards); `same.png` + `same.jpg` keep separate label files (platform-4/5). |
 | `test_import_matches_labels_by_folder_not_just_name` | `train/images/dup.png` gets `train/labels/dup.txt`, `valid/…` its own (platform-6). |
@@ -436,7 +484,7 @@ One test per bug report of the 2026-11-08 test run (`~/yaap-visdrone-test/2026-1
 |---|---|
 | Which status goes in which queue | rejected is **not** in To review but **is** in Needs re-annotation · annotated, review, auto-annotated, empty **are** in To review · approved and unannotated are **not** (8 checks) · each of the 7 statuses is never in both queues (7 checks) |
 | Review grid | To review count is 2 · Needs re-annotation count is 1 · ✕ on a rejected image clears it back to annotated |
-| Quick Review | Reject sets `needs_reannotation` |
+| Quick Review | Reject sets `fix` |
 | Clicking a tile | a To review tile opens Quick Review at that image · an Approved tile opens Quick Review · a Needs re-annotation tile still opens the editor |
 | Leaving Quick Review | ⏏ Exit returns to project Home · so does `Esc` |
 
@@ -449,7 +497,7 @@ One test per bug report of the 2026-11-08 test run (`~/yaap-visdrone-test/2026-1
 | Classes added | Classes offers "Label them →" (1 image waiting) · it opens the editor on just the outlined images · with classes, Find all opens in By class |
 | Run a model → Rejected images | choosing that scope ticks "Replace existing" · only the rejected images are sent · with the duplicate-overlap setting |
 
-### `test-model.test.html` — the Test model page (19 checks)
+### `test-model.test.html` — the Test model page (20 checks; the page size defaults to 50)
 
 | Scenario | Checks |
 |---|---|
@@ -467,6 +515,30 @@ One test per bug report of the 2026-11-08 test run (`~/yaap-visdrone-test/2026-1
 | Full-screen log | opens · asks for 5000 lines · has the latest line · fills the screen |
 | Viewer closing | Close closes and empties it · clicking the dark area closes it · a late "close" event doesn't wipe a viewer that was reopened · navigating away closes it |
 | Plots | results.png opens full screen · clicking toggles actual size · plots reload once when the job finishes · a finished job's plots don't reload on every poll |
+
+### `navigation.test.html` — the rail, Overview, Review queue, tab bars (31 checks)
+
+The rail has the nine items in order and no Versions / Test model buttons · Overview: project name, the *What's next* card
+with who does it and a button that fits the step ("Review 60 images"), one bar segment per state sized by count, the
+legend, the class table, warnings and recent activity; an unknown view falls back to Overview · Versions lights up
+Dataset, Test model lights up Train; the tab bars link Generate ↔ Versions and Train ↔ Test model · Images: the six-state
+chips, and the **To review** chip filters in place · Review opens the queue (auto, labeled, ready — not approved) and an
+empty queue goes back to Overview · Auto-label: six tabs, a tab shows only its pane, the Agent tab is red with the privacy
+warning, the project's command and the next step, and the chosen tab is remembered · Images also holds the drop bar and the **⋯ Dataset** dialog (download / import / merge), and `#/upload` still lands on Images.
+
+### `review-viewer.test.html` — the review screen's viewer (26 checks)
+
+The image fills the stage · all annotations drawn, smallest on top, the agent's note shown · `L` hides labels, `B` hides
+boxes too, holding `H` hides everything, a class chip hides one class, Fill 0 leaves outlines · the label size on screen
+is the same after zooming in, the label-size slider works, `F` fits · clicking a box selects it, `Del` removes just
+that box (saved with the `expect_ids` guard) · `→` / `←` step without a decision, `A` approves exactly the annotations
+shown · the settings are remembered · the grid's Size slider enlarges the tiles.
+
+### `paging.test.html` — 50 images per page (16 checks)
+
+A page is 50 · `pageCount` / `pageSlice` · the first page draws 50 tiles with a pager above and below · Next, Last,
+the page-number box and a page past the end · a short list shows only a count · a filter or sort change goes back to
+page 1.
 
 ### `editor-fixes.test.html` — editor regressions from the VisDrone test (31 checks)
 
@@ -487,12 +559,12 @@ button), a click and a key tag the image with one class, Ctrl+Z restores the pre
 ## 5. What the tests do **not** cover
 
 - **Real models.** No test runs ultralytics training, YOLO inference or SAM 3; those were checked by hand and with
-  live runs (steps in `FEATURES_USAGE.md`).
+  live runs (steps in `USAGE.md`, Part B).
 - **Real SSH.** Only settings, validation and the shape of the ssh command are tested.
 - **Newer UI.** There are no frontend tests yet for the Bootstrap card, the SAM "find all" walkthrough, the
   find-all-by-concept card, the health panel or the SSH tab ("Most uncertain first" now has some, after its
   wiring was found missing). The backend behind them is tested; the screens are
-  covered by the manual checks in `FEATURES_USAGE.md`.
+  covered by the manual checks in `USAGE.md` (Part B).
 
 ---
 
@@ -510,7 +582,11 @@ button), a click and a key tag the image with one class, Ctrl+Z restores the pre
 | SAM find all (editor `E`, dataset, generic) | `test_health_and_active.py` | `autolabel.test.html` |
 | Active learning ranking | `test_health_and_active.py` | — |
 | Bootstrap | `test_bootstrap.py` | — |
-| Review / QC | `test_autolabel.py`, `test_bootstrap.py` (guarded Accept) | `review.test.html` |
+| Review / QC | `test_autolabel.py`, `test_bootstrap.py` (guarded Accept) | `review.test.html`, `review-viewer.test.html`, `paging.test.html` |
+| Annotation history, status rules, jobs, rollback | `test_agent_foundations.py` | — |
+| Agent (MCP) tools and endpoint | `test_mcp.py` | — |
+| SAM prompt scoring, find-all with prompts, feedback | `test_agent_loop.py` | — |
+| Class rules, rule check, fill_missing, coverage | `test_auto_workflow.py` | — |
 | Training jobs, plots | `test_training.py` | `train-viewer.test.html` |
 | SSH training | `test_ssh_training.py` | — |
 | Test model | `test_model_testing.py` | `test-model.test.html` |

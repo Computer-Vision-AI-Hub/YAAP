@@ -9,7 +9,7 @@ test(async t => {
     classes: [{ id: 1, name: "cat", color: "#f00" }, { id: 2, name: "dog", color: "#0f0" }] };
   // server order differs from the order a QC-scoped annotate list may use
   const IMAGES = [3, 1, 2].map(id => ({ id, filename: `i${id}.png`, width: 100, height: 100,
-    status: "unannotated", annotation_count: 0, split: "" }));
+    status: "new", annotation_count: 0, split: "" }));
   const puts = [];
   await t.boot({ routes: [
     ["GET", /\/api\/projects$/, () => []],
@@ -90,12 +90,12 @@ test(async t => {
   // ── Exit and running past the last image both land on the project Home view
   await t.go("#/p/1/annotate");
   document.querySelector("#edExit").click(); await t.sleep(100);
-  t.check("Exit lands on project Home", location.hash === "#/p/1/review", location.hash);
+  t.check("Exit lands on the project Overview", location.hash === "#/p/1/overview", location.hash);
   await t.go("#/p/1/annotate");
   S.curImage = S.images.length - 1;
   await route(); await t.sleep(150);
   document.querySelector("#nextImg").click(); await t.sleep(100);
-  t.check("Next on the last image exits to project Home", location.hash === "#/p/1/review", location.hash);
+  t.check("Next on the last image exits to the Overview", location.hash === "#/p/1/overview", location.hash);
 
   // ── "Most uncertain first": hidden until images are ranked, then walks the ranking
   await t.go("#/p/1/classes");

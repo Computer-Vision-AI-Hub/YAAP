@@ -15,7 +15,7 @@ def test_upload_creates_image_with_dimensions(client):
     assert len(body["created"]) == 1
     assert body["created"][0]["width"] == 64
     assert body["created"][0]["height"] == 48
-    assert body["created"][0]["status"] == "unannotated"
+    assert body["created"][0]["status"] == "new"
     assert body["skipped"] == []
 
 
@@ -65,7 +65,7 @@ def test_replace_annotations_sets_status_annotated(client):
                                  "data": {"x": 1, "y": 2, "w": 10, "h": 10}}]}
     r = client.put(f"/api/projects/{pid}/images/{iid}/annotations", json=payload)
     assert r.status_code == 200
-    assert r.json()["status"] == "annotated"
+    assert r.json()["status"] == "labeled"
     assert len(r.json()["annotations"]) == 1
 
     r = client.get(f"/api/projects/{pid}/images/{iid}/annotations")
@@ -83,7 +83,7 @@ def test_replace_annotations_with_empty_list_reverts_to_unannotated(client):
     client.put(f"/api/projects/{pid}/images/{iid}/annotations", json=payload)
 
     r = client.put(f"/api/projects/{pid}/images/{iid}/annotations", json={"annotations": []})
-    assert r.json()["status"] == "unannotated"
+    assert r.json()["status"] == "new"
 
 
 def test_replace_annotations_rejects_unknown_class(client):

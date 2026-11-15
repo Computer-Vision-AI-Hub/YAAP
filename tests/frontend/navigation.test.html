@@ -1,0 +1,115 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>navigation</title>
+<script src="harness.js"></script>
+<script>
+// The project's navigation: the rail, the Overview page, the Review queue as its own item, tab bars that join
+// Generate + Versions and Train + Test model, and the Auto-label tabs (the Agent tab is red).
+test(async t => {
+  const PROJECT = { id: 1, name: "Boards", description: "UP boards", task_type: "detect", image_count: 120, annotated_count: 15,
+    predicted_count: 50, classes: [{ id: 1, name: "cat", color: "#f00" }] };
+  const STATUS = ["auto", "labeled", "ready", "approved"];
+  const IMAGES = STATUS.map((status, i) => ({ id: i + 1, filename: `${i + 1}.png`, width: 100, height: 100, status,
+    annotation_count: 1, proposal_count: 0, split: "", review_flags: [], review_note: "" }));
+  const HEALTH = { images: 120, by_status: { new: 50, auto: 30, labeled: 10, ready: 20, fix: 5, approved: 5 },
+    classes: [{ id: 1, name: "cat", objects: 40, images: 30, has_description: true }],
+    warnings: ["Class “cat” has only 40 object(s)."] };
+  const COVER = { stage: "review", who: "person", next_step: "20 image(s) ready for you, 5 to fix — your turn.",
+    classes: [{ class_id: 1, class: "cat", state: "covered", labeled_by: "SAM 3 prompt", machine_objects: { "SAM 3 prompt": 3 },
+      images_missing_it: null, your_images: 3, your_objects: 3, has_prompts: true }], images: {}, needs_your_labels: [] };
+  await t.boot({ routes: [
+    ["GET", /\/api\/projects$/, () => []],
+    ["GET", /\/api\/projects\/1$/, () => PROJECT],
+    ["GET", /\/quality\/health$/, () => HEALTH],
+    ["GET", /\/quality\/coverage$/, () => COVER],
+    ["GET", /\/activity/, () => [{ id: 1, actor: "agent", kind: "job.done", message: "find_all job 4 done", created_at: "" }]],
+    ["GET", /\/api\/models/, () => ({ weights: [], pretrained: ["yolo11n.pt"], rtdetr: [], rfdetr_available: false, rfdetr: [] })],
+    ["GET", /\/bootstrap$/, () => ({ task: "detect", models: ["yolo11n.pt"], default_model: "yolo11n.pt", labeled: 0,
+      background: 0, new: 2, unreviewed: 0, min_labeled: 5, recommended: 10, auto_epochs: 150, next_round: 1,
+      new_since_last: null, last: null })],
+    ["GET", /\/active-learning$/, () => ({ scored: 0, model_name: "", scored_at: null })],
+    ["GET", /\/images$/, () => IMAGES.map(x => ({ ...x }))],
+    ["GET", /\/images\/\d+\/annotations$/, () => []],
+  ] });
+  const q = s => document.querySelector(s), qa = s => [...document.querySelectorAll(s)];
+
+  // ── the rail
+  const rail = qa("#rail .rail-btn[data-view]").map(b => b.dataset.view);
+  t.check("the rail has the nine items, in order (Project · Label · Ship)",
+    rail.join() === "overview,images,classes,annotate,autolabel,review,generate,train,activity", rail.join());
+  t.check("Versions and Test model are tabs, not rail items", !rail.includes("versions") && !rail.includes("testmodel"));
+
+  // ── overview
+  await t.go("#/p/1/overview", 300);
+  t.check("Overview shows the project name", q("#stage h1").textContent === "Boards", q("#stage h1").textContent);
+  t.check("it says what's next and who does it", q(".ov-next-body").textContent.includes("20 image(s) ready for you")
+    && q(".ov-who").textContent === "you", q(".ov-next-body")?.textContent);
+  t.check("the main button fits the next step", qa(".ov-next .btn").some(b => b.textContent === "Review 60 images" && b.classList.contains("primary")),
+    qa(".ov-next .btn").map(b => b.textContent));
+  const segs = qa(".ov-seg");
+  t.check("the bar has one segment per state that has images, sized by count", segs.length === 6 &&
+    segs.find(s => s.dataset.st === "new").style.flex.startsWith("50") && segs.find(s => s.dataset.st === "fix").style.flex.startsWith("5"),
+    segs.map(s => s.dataset.st + s.style.flex));
+  t.check("the legend counts every state", q(".ov-legend").textContent.includes("Approved 5") && q(".ov-legend").textContent.includes("Needs fix 5"),
+    q(".ov-legend").textContent);
+  t.check("the class table shows objects, images and who labeled it", q(".ov-table").textContent.includes("cat") &&
+    q(".ov-table").textContent.includes("40") && q(".ov-table").textContent.includes("SAM 3 prompt"), q(".ov-table").textContent);
+  t.check("warnings and recent activity are listed", q(".ov-warn li") && q(".ov-feed").textContent.includes("find_all job 4 done"));
+  t.check("the Overview rail item is active", q('.rail-btn[data-view="overview"]').classList.contains("active"));
+  t.check("an unknown view falls back to the Overview", (await t.go("#/p/1/nonsense", 300), q("#stage h1").textContent === "Boards"));
+
+  // ── the rail follows grouped views
+  await t.go("#/p/1/versions", 100);
+  t.check("Versions lights up Dataset", q('.rail-btn[data-view="generate"]').classList.contains("active"));
+  await t.go("#/p/1/testmodel", 100);
+  t.check("Test model lights up Train", q('.rail-btn[data-view="train"]').classList.contains("active"));
+  const tabs = h => { const d = document.createElement("div"); d.innerHTML = h; return [...d.querySelectorAll("a")]; };
+  const ds = tabs(groupTabs(DATASET_TABS, "versions")), tr = tabs(groupTabs(TRAIN_TABS, "train"));
+  t.check("Dataset has Generate and Versions tabs, the current one highlighted", ds.length === 2 &&
+    ds[0].getAttribute("href") === "#/p/1/generate" && ds[1].classList.contains("primary") && !ds[0].classList.contains("primary"));
+  t.check("Train has Train and Test model tabs", tr.length === 2 && tr[1].getAttribute("href") === "#/p/1/testmodel" && tr[0].classList.contains("primary"));
+
+  // ── Images: chips only filter now
+  S.qcFilter = "approved";
+  await t.go("#/p/1/images", 200);
+  t.check("Images shows the grid with the six-state chips", qa("#qcFilters [data-f]").map(b => b.dataset.f).join() ===
+    "reviewable,new,auto,labeled,ready,fix,approved", qa("#qcFilters [data-f]").map(b => b.dataset.f).join());
+  q('#qcFilters [data-f="reviewable"]').click(); await t.sleep(100);
+  t.check("the To review chip filters in place (no jump into a viewer)", location.hash === "#/p/1/images" && S.qcFilter === "reviewable" &&
+    qa("#qcGrid .qc-tile").length === 3, qa("#qcGrid .qc-tile").length);
+
+  // ── Review is its own queue
+  await t.go("#/p/1/review", 300);
+  t.check("Review opens the queue on the first waiting image", q(".qr") && q("#stage .sub").textContent.includes("1 of 3"),
+    q("#stage .sub")?.textContent);
+  t.check("the Review rail item is active", q('.rail-btn[data-view="review"]').classList.contains("active"));
+  q("#qrNext").click(); await t.sleep(150);
+  t.check("the queue holds auto, labeled and ready images, not approved ones", q("#stage .sub").textContent.includes("2 of 3"));
+  IMAGES.forEach(im => { im.status = "approved"; });
+  await t.go("#/p/1/images", 100); await t.go("#/p/1/review", 300);
+  t.check("an empty queue goes back to the Overview", location.hash === "#/p/1/overview", location.hash);
+
+  // ── Auto-label tabs
+  await t.go("#/p/1/autolabel", 300);
+  const panes = () => qa(".al-pane").filter(el => !el.hidden).map(el => el.dataset.pane);
+  t.check("Auto-label opens on Bootstrap", panes().join() === "bootstrap", panes().join());
+  t.check("there are six tabs", qa("#alTabs [data-tab]").length === 6);
+  q('#alTabs [data-tab="sam"]').click();
+  t.check("a tab shows only its pane", panes().join() === "sam" && q("#faGo") !== null);
+  q('#alTabs [data-tab="agent"]').click(); await t.sleep(150);
+  t.check("the Agent tab is red", q('#alTabs [data-tab="agent"]').classList.contains("tab-red") && !!q(".tab-red-card"));
+  t.check("…and warns that pictures may leave the machine", q(".tab-red-card").textContent.includes("pictures may leave your machine"));
+  t.check("…shows the project's command and the next step", q(".tab-red-card pre:last-of-type").textContent.includes("/mcp__yaap__auto_annotate 1") &&
+    q("#alAgentNext").textContent.includes("20 image(s) ready for you"), q("#alAgentNext").textContent);
+  await t.go("#/p/1/classes", 100); await t.go("#/p/1/autolabel", 300);
+  t.check("the chosen tab is remembered", panes().join() === "agent", panes().join());
+  // ── Images is also where images are added and datasets move in/out
+  await t.go("#/p/1/review", 100); await t.go("#/p/1/images", 300);
+  t.check("Images has a slim drop bar above the grid", !!q(".dropbar#dz") && !!q("#qcGrid"));
+  q("#dsMenu").click(); await t.sleep(100);
+  t.check("⋯ Dataset opens download / import / merge", !!q("#rawGo") && !!q("#impGo") && !!q("#mrgGo"));
+  q("#dsClose").click();
+  await t.go("#/p/1/upload", 300);
+  t.check("the old #/upload address still lands on Images", !!q("#dz") && !!q("#qcGrid"));
+});
+</script>

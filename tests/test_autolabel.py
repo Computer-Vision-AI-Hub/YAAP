@@ -1,7 +1,7 @@
 """Auto-label as a background job: progress tracking, and the new
-preview/approve gate — predictions must land as status="auto-annotated", never
-"review" directly; only an explicit approval (per-image or bulk, both just
-the ordinary PATCH the frontend calls) promotes an image to "review".
+preview/approve gate — predictions must land as status="auto", never
+"ready" directly; only an explicit approval (per-image or bulk, both just
+the ordinary PATCH the frontend calls) promotes an image to "ready".
 
 inference.predict() is monkeypatched everywhere here: it needs a real model
 loaded (torch/ultralytics), which this suite deliberately doesn't depend on
@@ -40,23 +40,23 @@ def test_autolabel_runs_as_job_and_leaves_status_auto_annotated(client, monkeypa
     assert "object(s) found" in job["log"]
 
     im = client.get(f"/api/projects/{pid}/images").json()[0]
-    # neither "annotated" (would hide it from a dedicated auto-label triage
-    # filter) nor "review" (would skip the approval gate entirely)
-    assert im["status"] == "auto-annotated"
+    # neither "labeled" (would hide it from a dedicated auto-label triage
+    # filter) nor "ready" (would skip the approval gate entirely)
+    assert im["status"] == "auto"
 
 
 def test_clearing_annotations_resets_status_to_unannotated(client, monkeypatch):
     """The QC grid's erase button (🗑) is just this endpoint with an empty
-    list — works from any prior status, including auto-annotated."""
+    list — works from any prior status, including auto."""
     from backend.routers import models as models_router
     monkeypatch.setattr(models_router.inference, "predict", _fake_predict)
 
     pid, iid = _project_with_image(client)
     client.post(f"/api/projects/{pid}/autolabel", json={"model_name": "yolo11n.pt"})
-    assert client.get(f"/api/projects/{pid}/images").json()[0]["status"] == "auto-annotated"
+    assert client.get(f"/api/projects/{pid}/images").json()[0]["status"] == "auto"
 
     r = client.put(f"/api/projects/{pid}/images/{iid}/annotations", json={"annotations": []})
-    assert r.json()["status"] == "unannotated"
+    assert r.json()["status"] == "new"
     assert r.json()["annotations"] == []
     assert client.get(f"/api/projects/{pid}/images/{iid}/annotations").json() == []
 
@@ -83,8 +83,8 @@ def test_approving_preview_image_moves_it_to_review(client, monkeypatch):
     pid, iid = _project_with_image(client)
     client.post(f"/api/projects/{pid}/autolabel", json={"model_name": "yolo11n.pt"})
 
-    r = client.patch(f"/api/projects/{pid}/images/{iid}", json={"status": "review"})
-    assert r.json()["status"] == "review"
+    r = client.patch(f"/api/projects/{pid}/images/{iid}", json={"status": "ready"})
+    assert r.json()["status"] == "ready"
 
 
 def test_autolabel_with_no_images_returns_400(client):
@@ -104,7 +104,7 @@ def test_autolabel_ignores_image_ids_from_another_project(client, monkeypatch):
                     json={"model_name": "yolo11n.pt", "image_ids": [iid_a]})
     assert r.status_code == 400
     assert client.get(f"/api/projects/{pid_a}/images/{iid_a}/annotations").json() == []
-    assert client.get(f"/api/projects/{pid_a}/images").json()[0]["status"] == "unannotated"
+    assert client.get(f"/api/projects/{pid_a}/images").json()[0]["status"] == "new"
 
 
 def test_inference_error_is_logged_not_fatal(client, monkeypatch):

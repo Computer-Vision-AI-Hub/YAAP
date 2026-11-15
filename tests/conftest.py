@@ -27,6 +27,7 @@ def _clean_db():
     PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
     from backend.services import jobs
     jobs.cancel_leave()                 # no idle-shutdown state leaks between tests
+    jobs._agent_seen = 0.0
     yield
 
 

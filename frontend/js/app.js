@@ -32,15 +32,26 @@ const err = e => toast(e.message || String(e), "err");
 
 function nav(view) { location.hash = S.project ? `#/p/${S.project.id}/${view}` : "#/"; }
 
+// rail buttons that cover several views (the view's tab bar switches between them)
+const RAIL_OF = { quickreview: "review", versions: "generate", testmodel: "train" };
+// tab bars that connect views of one rail item: Dataset = Generate + Versions, Train = Train + Test model
+const DATASET_TABS = [["generate", "⚙ Generate"], ["versions", "⬇ Versions & export"]];
+const TRAIN_TABS = [["train", "▶ Train"], ["testmodel", "🧪 Test model"]];
+function groupTabs(items, active) {
+  return `<div class="row group-tabs">${items.map(([v, label]) =>
+    `<a class="btn small ${v === active ? "primary" : "ghost"}" href="#/p/${S.project.id}/${v}">${label}</a>`).join("")}</div>`;
+}
+
 window.addEventListener("hashchange", route);
 window.addEventListener("DOMContentLoaded", () => {
   $("#brand").onclick = () => { location.hash = "#/"; };
-  // the rail's "Home" button (data-view="review") doubles as the project
-  // dashboard — while the annotator is open it owns leaving (saves, then may
-  // confirm pushing the current image to review) before landing there; every
-  // other rail button navigates straight to its view as usual.
+  // while the annotator is open it owns leaving (it saves first) — for every rail button
   $$(".rail-btn[data-view]").forEach(b => b.onclick = () => {
-    if (b.dataset.view === "review" && S.onLeaveAnnotate) return S.onLeaveAnnotate();
+    if (S.onLeaveAnnotate && b.dataset.view !== "annotate") {
+      const go = b.dataset.view;
+      S.onLeaveAnnotate(go);
+      return;
+    }
     nav(b.dataset.view);
   });
   $("#homeBtn").onclick = () => { location.hash = "#/"; };
@@ -95,15 +106,15 @@ async function route() {
   } catch (e) { err(e); location.hash = "#/"; return; }
   if (seq !== S.navSeq) return;
   $("#rail").hidden = false;
-  $$(".rail-btn").forEach(b => b.classList.toggle("active", b.dataset.view === view));
+  $$(".rail-btn").forEach(b => b.classList.toggle("active", b.dataset.view === (RAIL_OF[view] || view)));
   $("#topbarMid").innerHTML = `
     <span class="proj-crumb">${esc(S.project.name)}</span>
     <span class="task-badge ${S.project.task_type}">${S.project.task_type}</span>
     <span class="chip mono" title="labeled = done or checked by a person; predicted = model output nobody has reviewed yet">${S.project.image_count} imgs · ${S.project.annotated_count} labeled${S.project.predicted_count ? ` · ${S.project.predicted_count} predicted` : ""}</span>`;
-  ({ upload: viewUpload, annotate: viewAnnotate, review: viewReview, quickreview: viewQuickReview,
-     classes: viewClasses, autolabel: viewAutolabel,
+  ({ overview: viewOverview, upload: viewImages, images: viewImages, annotate: viewAnnotate, review: viewReviewQueue,
+     quickreview: viewQuickReview, classes: viewClasses, autolabel: viewAutolabel,
      generate: viewGenerate, versions: viewVersions, train: viewTrain,
-     testmodel: viewTestModel }[view] || viewReview)();
+     testmodel: viewTestModel, activity: viewActivity }[view] || viewOverview)();
 }
 
 /* ── home: projects ───────────────────────────────────────────────── */
@@ -136,7 +147,7 @@ async function viewHome() {
     </div></div>`;
 
   $$(".proj-card[data-id]").forEach(c => {
-    c.onclick = e => { if (!e.target.matches(".del")) location.hash = `#/p/${c.dataset.id}/review`; };
+    c.onclick = e => { if (!e.target.matches(".del")) location.hash = `#/p/${c.dataset.id}/overview`; };
     $(".del", c).onclick = async () => {
       const name = $("h2", c).textContent;
       if (!confirm(`Delete project "${name}"? Its images, labels, dataset versions, training runs and model ` +
@@ -206,21 +217,114 @@ function enableFrameViewer(host) {
   });
 }
 
-/* ── upload / dataset browser ─────────────────────────────────────── */
-async function viewUpload() {
-  const stage = $("#stage");
+/* ── overview: where the project stands and what to do next ──────── */
+const STATUS_LABEL = { new: "New", auto: "Auto", labeled: "Labeled", ready: "Ready", fix: "Needs fix", approved: "Approved" };
+const STATUS_HELP = {
+  new: "nothing on it yet", auto: "a model labeled it, nobody has looked", labeled: "a person labeled it",
+  ready: "passed the checks, waiting for you", fix: "sent back — the note says what", approved: "approved: training data",
+};
+async function viewOverview() {
+  const seq = S.navSeq;
   const p = S.project;
-  stage.innerHTML = `<div class="stage-pad">
-    <h1 class="page">Upload</h1>
-    <p class="sub">Drop images below. They are copied into this project's local folder and
-      thumbnailed for the browser — originals are never modified.</p>
-    <div class="dropzone" id="dz">Drop images here or click to browse
-      <div class="mono" style="font-size:11px;margin-top:8px;color:var(--faint)">jpg · png · bmp · webp · tiff</div>
-    </div>
-    <input type="file" id="fileIn" multiple accept="image/*" hidden>
+  let health, cover, events = [];
+  try {
+    [health, cover] = await Promise.all([API.health(p.id), API.coverage(p.id)]);
+    events = (await API.activity(p.id)).slice(0, 6);
+  } catch (e) { if (!health) return err(e); }
+  if (seq !== S.navSeq) return;
+  const by = health.by_status || {};
+  const total = health.images || 0;
+  const n = k => by[k] || 0;
+  const waiting = n("auto") + n("labeled") + n("ready");
+  const who = { agent: "agent", person: "you", nobody: "" }[cover?.who] || "";
+  const next = cover && cover.stage !== "done" ? cover.next_step : "Every image is approved — generate a dataset version.";
+  const act = [];                                               // the buttons that fit the next step
+  if (!total) act.push(["Upload images", "images", true]);
+  else {
+    if (cover?.who === "person" && ["label_examples", "label_missing"].includes(cover.stage)) act.push(["Label images", "annotate", true]);
+    if (waiting) act.push([`Review ${waiting} image${waiting === 1 ? "" : "s"}`, "review", cover?.who === "person" && cover.stage === "review"]);
+    if (cover?.who === "agent") act.push(["Let an agent do this", "autolabel", true]);
+    if (n("new")) act.push(["Auto-label", "autolabel", false]);
+    if (n("approved")) act.push(["Generate a dataset", "generate", false]);
+  }
+  $("#stage").innerHTML = `<div class="stage-pad" style="max-width:none">
+    <h1 class="page">${esc(p.name)}</h1>
+    <p class="sub">${esc(p.description || "")}${p.description ? " · " : ""}${p.task_type} · ${p.classes.length} class${p.classes.length === 1 ? "" : "es"}</p>
 
-    <h3 class="sect">Dataset in / out</h3>
-    <div class="card row" style="align-items:flex-start;gap:22px;flex-wrap:wrap">
+    <div class="card ov-next">
+      <div class="ov-next-head">What's next${who ? ` <span class="chip mono ov-who ${cover.who}">${who}</span>` : ""}</div>
+      <div class="ov-next-body">${esc(next)}</div>
+      <div class="row" style="gap:8px;margin-top:12px">${act.map(([label, view, primary]) =>
+        `<a class="btn ${primary ? "primary" : ""}" href="#/p/${p.id}/${view}">${esc(label)}</a>`).join("")}</div>
+    </div>
+
+    <h3 class="sect">Images <span class="mono faint" style="font-size:12px">${total}</span></h3>
+    ${total ? `<div class="ov-bar" title="images by state">${Object.keys(STATUS_LABEL).filter(k => n(k)).map(k =>
+        `<a class="ov-seg st-${k}" style="flex:${n(k)}" href="#/p/${p.id}/images" data-st="${k}"
+           title="${STATUS_LABEL[k]}: ${n(k)} — ${STATUS_HELP[k]}">${n(k) / total > 0.06 ? n(k) : ""}</a>`).join("")}</div>
+      <div class="ov-legend">${Object.keys(STATUS_LABEL).map(k =>
+        `<span title="${STATUS_HELP[k]}"><i class="ov-dot st-${k}"></i>${STATUS_LABEL[k]} <b class="mono">${n(k)}</b></span>`).join("")}</div>`
+      : `<div class="empty">No images yet.</div>`}
+
+    <div class="ov-cols">
+      <div>
+        <h3 class="sect">Classes</h3>
+        <table class="fb-table ov-table"><tr><th>Class</th><th>Objects</th><th>Images</th><th>Labeled by</th></tr>
+          ${(cover?.classes || []).map(c => {
+            const hc = (health.classes || []).find(x => x.id === c.class_id) || {};
+            return `<tr><td><span class="swatch" style="background:${(p.classes.find(x => x.id === c.class_id) || {}).color || "#999"}"></span>${esc(c.class)}</td>
+              <td>${hc.objects ?? 0}</td><td>${hc.images ?? 0}</td>
+              <td>${c.state === "needs_your_labels" ? "<b>you only</b>" : esc(c.labeled_by)}${c.state === "partial" ? ` <span class="faint">· missing on ${c.images_missing_it}</span>` : ""}</td></tr>`;
+          }).join("") || `<tr><td colspan="4" class="faint">No classes yet — <a href="#/p/${p.id}/classes">add some</a>.</td></tr>`}
+        </table>
+        ${(health.warnings || []).length ? `<ul class="ov-warn">${health.warnings.slice(0, 4).map(w => `<li>${esc(w)}</li>`).join("")}</ul>` : ""}
+      </div>
+      <div>
+        <h3 class="sect">Recent activity <a class="faint" style="font-size:12px;margin-left:8px" href="#/p/${p.id}/activity">all →</a></h3>
+        <div class="ov-feed">${events.map(e => `<div class="ev-row"><span class="ev-actor ${esc(e.actor)}">${esc(e.actor)}</span>${esc(e.message)}</div>`).join("")
+          || `<div class="empty" style="padding:16px">Nothing yet.</div>`}</div>
+      </div>
+    </div>
+  </div>`;
+}
+
+/* ── adding images and moving datasets in/out (used by the Images page) ─────────── */
+async function uploadFiles(files, dz) {
+  if (!files.length) return;
+  const p = S.project, idle = dz.innerHTML;
+  const say = t => { const n = dz.querySelector(".dz-text"); if (n) n.textContent = t; };
+  say(`Uploading 0 / ${files.length}…`);
+  let n = 0;
+  try {
+    const res = await API.upload(p.id, files, () => say(`Uploading ${++n} / ${files.length}…`));
+    toast(`✓ Uploaded ${res.created.length} image(s)` +
+          (res.skipped.length ? `, skipped ${res.skipped.length}` : ""), "ok", 8000);
+  } catch (e) { err(e); dz.innerHTML = idle; }
+  route();
+}
+
+// The drop zone: big when the project has no images yet, a slim bar above the grid otherwise.
+function dropZoneHtml(empty) {
+  return `<div class="${empty ? "dropzone" : "dropbar"}" id="dz"><span class="dz-text">${empty
+      ? "Drop images here or click to browse" : "⬆ Drop images here or click to add"}</span>
+      <span class="mono dz-types">jpg · png · bmp · webp · tiff</span>
+      <button class="btn small ghost" id="dsMenu" title="Download, import or merge a whole dataset">⋯ Dataset</button></div>
+    <input type="file" id="fileIn" multiple accept="image/*" hidden>`;
+}
+function wireDropZone() {
+  const dz = $("#dz"), fi = $("#fileIn");
+  dz.onclick = e => { if (!e.target.closest("button")) fi.click(); };
+  dz.ondragover = e => { e.preventDefault(); dz.classList.add("drag"); };
+  dz.ondragleave = () => dz.classList.remove("drag");
+  dz.ondrop = e => { e.preventDefault(); dz.classList.remove("drag"); uploadFiles([...e.dataTransfer.files], dz); };
+  fi.onchange = () => uploadFiles([...fi.files], dz);
+  $("#dsMenu").onclick = () => datasetDialog();
+}
+
+async function datasetDialog() {
+  const p = S.project;
+  openModal(`<h2 style="margin:0 0 12px">Dataset in / out</h2>
+    <div class="row" style="align-items:flex-start;gap:22px;flex-wrap:wrap">
       <div>
         <div style="font-weight:600;margin-bottom:6px">Download</div>
         <p class="sub" style="margin-bottom:8px;max-width:260px">Every current image + annotation,
@@ -243,26 +347,8 @@ async function viewUpload() {
         <button class="btn" id="mrgGo">Merge in</button>
       </div>
     </div>
-  </div>`;
-
-  const dz = $("#dz"), fi = $("#fileIn");
-  dz.onclick = () => fi.click();
-  dz.ondragover = e => { e.preventDefault(); dz.classList.add("drag"); };
-  dz.ondragleave = () => dz.classList.remove("drag");
-  dz.ondrop = e => { e.preventDefault(); dz.classList.remove("drag"); doUpload([...e.dataTransfer.files]); };
-  fi.onchange = () => doUpload([...fi.files]);
-
-  async function doUpload(files) {
-    if (!files.length) return;
-    dz.textContent = `Uploading 0 / ${files.length}…`;
-    let n = 0;
-    try {
-      const res = await API.upload(p.id, files, () => { dz.textContent = `Uploading ${++n} / ${files.length}…`; });
-      toast(`✓ Uploaded ${res.created.length} image(s)` +
-            (res.skipped.length ? `, skipped ${res.skipped.length}` : ""), "ok", 8000);
-    } catch (e) { err(e); }
-    route();
-  }
+    <div class="row" style="margin-top:16px"><span style="flex:1"></span><button class="btn ghost" id="dsClose">Close</button></div>`);
+  $("#dsClose").onclick = closeModal;
 
   $("#rawGo").onclick = () => {
     const a = document.createElement("a");
@@ -281,7 +367,7 @@ async function viewUpload() {
             (res.images_skipped ? `, skipped ${res.images_skipped}` : "") +
             (res.label_lines_skipped ? ` · ${res.label_lines_skipped} malformed label line(s) skipped, e.g. ${res.label_line_errors[0]}` : ""),
             res.label_lines_skipped ? "err" : "ok", 10000);
-      route();
+      closeModal(); route(); return;
     } catch (e) { err(e); }
     btn.disabled = false; btn.textContent = label;
   };
@@ -302,74 +388,139 @@ async function viewUpload() {
       const res = await API.mergeProject(p.id, { source_project_id: sid });
       toast(`Merged ${res.images_merged} image(s)` +
             (res.images_skipped ? `, skipped ${res.images_skipped}` : ""), "ok");
-      route();
+      closeModal(); route(); return;
     } catch (e) { err(e); }
     btn.disabled = false;
   };
 }
 
+/* ── paging: every long list of images is shown 50 at a time ──────── */
+const PAGE_SIZE = 50;
+const pageCount = total => Math.max(1, Math.ceil(total / PAGE_SIZE));
+const pageSlice = (list, page) => list.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
+function pagerHtml(total, page) {
+  if (!total) return "";
+  const pages = pageCount(total), from = page * PAGE_SIZE + 1, to = Math.min(total, (page + 1) * PAGE_SIZE);
+  if (pages === 1) return `<div class="pager"><span class="faint">${total} image${total === 1 ? "" : "s"}</span></div>`;
+  const b = (go, label, off, title) => `<button class="btn small" data-pg="${go}" ${off ? "disabled" : ""} title="${title}">${label}</button>`;
+  return `<div class="pager">
+    ${b("first", "«", page === 0, "First page")}${b("prev", "‹ Previous", page === 0, "Previous 50")}
+    <span class="pager-pos">${from}–${to} of ${total} · page
+      <input class="input" type="number" min="1" max="${pages}" value="${page + 1}" data-pgjump title="Go to page"> of ${pages}</span>
+    ${b("next", "Next ›", page >= pages - 1, "Next 50")}${b("last", "»", page >= pages - 1, "Last page")}
+  </div>`;
+}
+// Fills `host` with the pager and wires it: setPage(n) is called with the new 0-based page.
+function mountPager(host, total, page, setPage) {
+  if (!host) return;
+  host.innerHTML = pagerHtml(total, page);
+  const last = pageCount(total) - 1;
+  $$("[data-pg]", host).forEach(btn => btn.onclick = () =>
+    setPage({ first: 0, prev: page - 1, next: page + 1, last }[btn.dataset.pg]));
+  const jump = $("[data-pgjump]", host);
+  if (jump) jump.onchange = () => setPage(Math.min(last, Math.max(0, (parseInt(jump.value, 10) || 1) - 1)));
+}
+
 /* ── review / quality control ────────────────────────────────────── */
-// "review" = graduated from auto-label into the main QC queue; "needs_reannotation"
-// = rejected by a human, a distinct status so it never overlaps with "To review".
-// Fixing + saving a rejected image flips it back to "annotated" (annotations.py),
-// so it reappears under "To review" on its own.
+// Six statuses (services/status.py): new · auto (a model labeled it) · labeled (a person did) · ready (passed the
+// checks) · fix (sent back with a reason) · approved. "To review" = auto + labeled + ready; "fix" is never in it.
+// Fixing + saving a "fix" image flips it to "labeled" (annotations.py), so it reappears under "To review".
 const QC_FILTERS = [
-  ["unannotated", "Unannotated"], ["reviewable", "To review"],
-  ["auto-annotated", "Auto-annotated"], ["needs_reannotation", "Needs re-annotation"],
-  ["approved", "Approved"],
+  ["reviewable", "To review"], ["new", "New"], ["auto", "Auto"], ["labeled", "Labeled"],
+  ["ready", "Ready"], ["fix", "Needs fix"], ["approved", "Approved"],
 ];
+const REVIEWABLE = ["auto", "labeled", "ready"];       // images that still need a person's decision
 const qcMatch = (im, filter) => filter === "proposals" ? im.proposal_count > 0 : filter === "reviewable"
-  ? (im.status === "annotated" || im.status === "auto-annotated" || im.status === "empty" || im.status === "review")
+  ? REVIEWABLE.includes(im.status)
   : im.status === filter;
 
-async function viewReview() {
+async function viewImages() {
   const seq = S.navSeq;
   const p = S.project;
   let images;
   try { images = await API.images(p.id); } catch (e) { return err(e); }
   if (seq !== S.navSeq) return;     // the user went to another view meanwhile
-  if (!images.length) { nav("upload"); return; }   // nothing to review yet — go straight to Upload
-  S.qcFilter = S.qcFilter || "reviewable";
+  if (!QC_FILTERS.some(([k]) => k === S.qcFilter)) S.qcFilter = "reviewable";
+  if (!S.qcTile) { try { S.qcTile = +localStorage.getItem("yaap.qcTile") || 180; } catch (_) { S.qcTile = 180; } }
 
   function render() {
+    if (!images.length) {
+      $("#stage").innerHTML = `<div class="stage-pad">
+        <h1 class="page">Images</h1>
+        <p class="sub">No images yet. They are copied into this project's local folder and thumbnailed for the
+          browser — originals are never modified. You can also import a dataset zip from the Dataset menu.</p>
+        ${dropZoneHtml(true)}</div>`;
+      wireDropZone();
+      return;
+    }
     const counts = {};
     for (const [k] of QC_FILTERS) counts[k] = images.filter(im => qcMatch(im, k)).length;
     const list = images.filter(im => qcMatch(im, S.qcFilter));
+    if (S.qcByPriority) list.sort((a, b) => (b.review_priority || 0) - (a.review_priority || 0) || a.id - b.id);
+    const flagged = images.filter(im => (im.review_flags || []).length).length;
+    S.qcPage = Math.min(S.qcPage || 0, pageCount(list.length) - 1);
 
-    $("#stage").innerHTML = `<div class="stage-pad">
-      <h1 class="page">Quality control</h1>
-      <p class="sub">Every image in one place — filter by review state, jump into an image to fix a
-        wrong label or box, approve it once it checks out, reject it to flag it for re-annotation, or
-        erase its annotations entirely (🗑) to send it back to unannotated.</p>
+    $("#stage").innerHTML = `<div class="stage-pad" style="max-width:none">
+      <h1 class="page">Images</h1>
+      <p class="sub">Add images, then filter by state, open one to fix a label, approve it, send it back with ✕, or
+        erase its annotations (🗑). To go through what is waiting for a decision, use <a href="#/p/${p.id}/review">Review</a>.</p>
+      ${dropZoneHtml(false)}
       <div class="row" style="margin-bottom:16px" id="qcFilters">
         ${QC_FILTERS.map(([k, label]) => `
           <button class="btn small ${k === S.qcFilter ? "primary" : "ghost"}" data-f="${k}">${label} <span class="mono">${counts[k] ?? 0}</span></button>`).join("")}
+        <span style="flex:1"></span>
+        <label class="qr-slider" title="How big the pictures in the grid are">Size
+          <input type="range" id="qcTile" min="120" max="320" step="20" value="${S.qcTile}"></label>
+        <label class="chk" title="Images with the most doubtful labels first — flags come from Check labels and from agents"><input type="checkbox" id="qcPrio" ${S.qcByPriority ? "checked" : ""}> Most doubtful first</label>
+        <button class="btn small ghost" id="qcValidate" title="Look for geometry problems, duplicates, low confidence and outliers; flags the images concerned">Check labels${flagged ? ` <span class="mono">${flagged} flagged</span>` : ""}</button>
       </div>
-      <div class="img-grid" id="qcGrid"></div>
+      <div id="qcPagerTop"></div>
+      <div class="img-grid" id="qcGrid" style="--tile:${S.qcTile}px"></div>
+      <div id="qcPagerBot"></div>
     </div>`;
+    wireDropZone();
+    const gotoPage = n => { S.qcPage = n; render(); $("#stage").scrollTop = 0; };
+    mountPager($("#qcPagerTop"), list.length, S.qcPage, gotoPage);
+    mountPager($("#qcPagerBot"), list.length, S.qcPage, gotoPage);
 
+    $("#qcTile").oninput = e => {
+      S.qcTile = +e.target.value;
+      $("#qcGrid").style.setProperty("--tile", S.qcTile + "px");
+      try { localStorage.setItem("yaap.qcTile", S.qcTile); } catch (_) {}
+    };
+
+    $("#qcPrio").onchange = e => { S.qcByPriority = e.target.checked; S.qcPage = 0; render(); };
+    $("#qcValidate").onclick = async () => {
+      try {
+        const r = await API.validate(p.id);
+        images = await API.images(p.id);
+        S.qcByPriority = true; S.qcPage = 0;
+        render();
+        toast(`Checked ${r.validated} image(s): ${r.flagged} flagged.`, "ok");
+      } catch (e) { err(e); }
+    };
     $$("#qcFilters [data-f]").forEach(b => b.onclick = () => {
-      S.qcFilter = b.dataset.f;
-      // both of these are single-image browsers, not grids — jump straight in
-      if (b.dataset.f === "reviewable") { startQuickReview(null, "review"); return; }
-      if (b.dataset.f === "approved") { startQuickReview(null, "approved"); return; }
+      S.qcFilter = b.dataset.f; S.qcPage = 0;
       render();
     });
 
     const host = $("#qcGrid");
     if (!list.length) { host.innerHTML = `<div class="empty" style="grid-column:1/-1">No images in this state.</div>`; return; }
-    host.innerHTML = list.map(im => `
-      <div class="img-tile qc-tile" data-id="${im.id}" title="${esc(im.filename)}">
+    host.innerHTML = pageSlice(list, S.qcPage).map(im => `
+      <div class="img-tile qc-tile" data-id="${im.id}" title="${esc(im.filename)}${im.review_note ? "\n" + esc(im.review_note) : ""}">
         <img loading="lazy" src="${API.thumbUrl(p.id, im.id)}" alt="">
         <span class="st ${im.status}"></span>
+        ${(im.review_flags || []).length || im.review_note ? `<div class="qc-flags">${(im.review_flags || []).map(f =>
+          `<span class="flag-chip" title="${esc(FLAG_HELP[f] || f)}">${esc(f.replace(/_/g, " "))}</span>`).join("")}${
+          im.review_note ? `<span class="flag-chip note" title="${esc(im.review_note)}">✎ note</span>` : ""}</div>` : ""}
         <div class="qc-actions">
           <button class="btn small" data-open="${im.id}" title="Open in editor">✎</button>
-          <button class="btn small ${im.status === "needs_reannotation" ? "danger" : ""}" data-reject="${im.id}"
-            title="${im.status === "needs_reannotation" ? "Flagged for re-annotation — clear flag" : "Reject — flag for re-annotation"}">✕</button>
+          <button class="btn small ${im.status === "fix" ? "danger" : ""}" data-reject="${im.id}"
+            title="${im.status === "fix" ? "Sent back for a fix — clear" : "Needs a fix — send it back"}">✕</button>
           <button class="btn small ${im.status === "approved" ? "primary" : ""}" data-approve="${im.id}"
             title="${im.status === "approved" ? "Un-approve" : "Approve"}">✓</button>
           <button class="btn small" data-clear="${im.id}" ${im.annotation_count ? "" : "disabled"}
-            title="Erase annotations — back to unannotated">🗑</button>
+            title="Erase annotations — back to new">🗑</button>
         </div>
         <span class="nm">${esc(im.filename)} · ${im.annotation_count} ann.</span>
       </div>`).join("");
@@ -378,29 +529,30 @@ async function viewReview() {
     // is the explicit way into the editor from there
     $$(".qc-tile", host).forEach(t => t.onclick = e => {
       if (e.target.closest("button")) return;
-      if (S.qcFilter === "reviewable") startQuickReview(+t.dataset.id, "review");
-      else if (S.qcFilter === "approved") startQuickReview(+t.dataset.id, "approved");
+      const im = images.find(x => x.id === +t.dataset.id);
+      if (REVIEWABLE.includes(im?.status)) startQuickReview(+t.dataset.id, "review");
+      else if (im?.status === "approved") startQuickReview(+t.dataset.id, "approved");
       else openReviewImage(+t.dataset.id);
     });
     $$("[data-open]", host).forEach(b => b.onclick = () => openReviewImage(+b.dataset.open));
     $$("[data-approve]", host).forEach(b => b.onclick = async () => {
       const im = images.find(x => x.id === +b.dataset.approve);
-      const next = im.status === "approved" ? "annotated" : "approved";
+      const next = im.status === "approved" ? "labeled" : "approved";
       try { im.status = (await API.patchImage(p.id, im.id, { status: next })).status; render(); }
       catch (e) { err(e); }
     });
     $$("[data-clear]", host).forEach(b => b.onclick = async () => {
       const im = images.find(x => x.id === +b.dataset.clear);
-      if (!confirm(`Erase all ${im.annotation_count} annotation(s) on "${im.filename}" and reset it to unannotated?`)) return;
+      if (!confirm(`Erase all ${im.annotation_count} annotation(s) on "${im.filename}" and make it new again?`)) return;
       try { await API.saveAnnotations(p.id, im.id, []); }
       catch (e) { return err(e); }
-      im.status = "unannotated"; im.annotation_count = 0;
+      im.status = "new"; im.annotation_count = 0;
       render();
       toast("Annotations cleared.", "ok");
     });
     $$("[data-reject]", host).forEach(b => b.onclick = async () => {
       const im = images.find(x => x.id === +b.dataset.reject);
-      const next = im.status === "needs_reannotation" ? "annotated" : "needs_reannotation";
+      const next = im.status === "fix" ? "labeled" : "fix";
       try { im.status = (await API.patchImage(p.id, im.id, { status: next })).status; render(); }
       catch (e) { err(e); }
     });
@@ -412,7 +564,7 @@ async function viewReview() {
     // overwritten by the fresh fetch before it's ever read).
     S.pendingImageId = imgId;
     S.annotateScope = S.qcFilter;   // confine Prev/Next + the counter to this section's images
-    S.warnIfAnnotated = S.qcFilter === "unannotated";
+    S.warnIfAnnotated = S.qcFilter === "new";
     nav("annotate");
   }
 
@@ -458,34 +610,56 @@ function boxIou(a, b) {
   return u > 0 ? ix * iy / u : 0;
 }
 
-// Shared by Quick Review and the auto-label preview grid: annotations -> SVG shapes + labels.
-function annotationShapesSvg(anns, classes, imgWidth) {
-  const strokeW = Math.max(2, Math.round(imgWidth / 350));
-  const fontSize = Math.min(42, Math.max(14, Math.round(imgWidth / 40)));
-  return anns.map(a => {
+// Shared by Quick Review, the auto-label preview grid and Test model: annotations -> SVG shapes + labels.
+// o.fontSize   label size in image pixels (default: from the image width)
+// o.strokePx   outline width in SCREEN pixels, constant at any zoom (default: scales with the image)
+// o.hidden     Set of class ids not to draw · o.selected  id of the annotation to highlight
+// o.conf       false = no confidence in the label · o.smallOnTop  small shapes drawn last (clickable)
+function annotationShapesSvg(anns, classes, imgWidth, o = {}) {
+  const strokeW = o.strokePx || Math.max(2, Math.round(imgWidth / 350));
+  const fixed = o.strokePx ? ` vector-effect="non-scaling-stroke"` : "";
+  const fontSize = o.fontSize || Math.min(42, Math.max(14, Math.round(imgWidth / 40)));
+  const pad = fontSize * 0.28;
+  let list = anns.filter(a => !(o.hidden && o.hidden.has(a.class_id)));
+  if (o.smallOnTop) {
+    const area = a => { const b = annBox(a); return b ? b.w * b.h : Infinity; };
+    list = list.slice().sort((a, b) => area(b) - area(a));
+  }
+  return list.map(a => {
     const c = classes.find(x => x.id === a.class_id);
     const color = c ? c.color : (a.color || "#999");
-    const name = (c ? c.name : (a.class_name || "?")) + (a.source === "model" ? ` ·${Math.round(a.confidence * 100)}%` : "");
+    const name = (c ? c.name : (a.class_name || "?")) +
+      (a.source === "model" && o.conf !== false ? ` ·${Math.round(a.confidence * 100)}%` : "");
+    const sel = o.selected != null && a.id === o.selected;
+    const paint = `fill="${color}" style="fill-opacity:var(--ann-fill,.2)" stroke="${sel ? "#fff" : color}"
+      stroke-width="${sel ? strokeW * 1.5 : strokeW}"${fixed}`;
     let shape, lx, ly;
     if (a.kind === "bbox") {
       const d = a.data;
-      shape = `<rect x="${d.x}" y="${d.y}" width="${d.w}" height="${d.h}" fill="${color}33" stroke="${color}" stroke-width="${strokeW}"/>`;
+      shape = `<rect x="${d.x}" y="${d.y}" width="${d.w}" height="${d.h}" ${paint}/>`;
       lx = d.x; ly = d.y;
     } else if (a.kind === "polygon") {
       const pts = a.data.points.map(pt => pt.join(",")).join(" ");
-      shape = `<polygon points="${pts}" fill="${color}33" stroke="${color}" stroke-width="${strokeW}"/>`;
+      shape = `<polygon points="${pts}" ${paint}/>`;
       [lx, ly] = a.data.points[0];
     } else if (a.kind === "classification") {
       shape = ""; lx = 0; ly = 0;                   // whole-image class: just the tag, top-left
     } else return "";
-    // label tag — clamped so it never sits above the image's own top edge
-    const labelY = Math.max(fontSize + 4, ly);
-    const labelW = Math.max(name.length * fontSize * 0.62, fontSize * 1.6);
-    const label = `<rect x="${lx}" y="${labelY - fontSize - 4}" width="${labelW}" height="${fontSize + 6}" fill="${color}"/>
-      <text x="${lx + 4}" y="${labelY - 5}" font-size="${fontSize}" font-family="monospace"
+    // label tag above the shape's corner — clamped so it never sits above the image's own top edge
+    const labelY = Math.max(fontSize + pad, ly);
+    const labelW = name.length * fontSize * 0.62 + pad * 2;
+    const label = `<rect x="${lx}" y="${labelY - fontSize - pad}" width="${labelW}" height="${fontSize + pad * 1.4}" fill="${color}"/>
+      <text x="${lx + pad}" y="${labelY - pad * 0.9}" font-size="${fontSize}" font-family="monospace"
         font-weight="600" fill="#0a0a0a">${esc(name)}</text>`;
-    return `<g class="ann-box">${shape}</g><g class="ann-label">${label}</g>`;
+    return `<g class="ann${sel ? " sel" : ""}" data-ann="${a.id ?? ""}"><g class="ann-box">${shape}</g><g class="ann-label">${label}</g></g>`;
   }).join("");
+}
+
+// The rail's Review item: the queue of everything waiting for a decision (auto, labeled, ready), one image at a time.
+function viewReviewQueue() {
+  S.reviewMode = "review";
+  S.pendingImageId = null;
+  return viewQuickReview();
 }
 
 function startQuickReview(imgId, mode = "review") {
@@ -494,12 +668,20 @@ function startQuickReview(imgId, mode = "review") {
   nav("quickreview");
 }
 
-/* ── quick review: a single-image browser with two modes.
-   "review"   — accept/reject, auto-advances, drains the "To review" queue.
-   "approved" — prev/next arrows to browse, plus a revert button; nothing
-                auto-advances except a revert (which removes that image from
-                the approved set, so it makes sense to move on). Both share
-                zoom/pan (wheel or +/− buttons) on the image itself. ── */
+// How the review screen draws annotations — remembered per browser.
+const QR_DEFAULTS = { labels: true, boxes: true, fill: 0.1, labelPx: 12 };
+function qrLoadPrefs() {
+  try { return { ...QR_DEFAULTS, ...JSON.parse(localStorage.getItem("yaap.reviewView") || "{}") }; }
+  catch (_) { return { ...QR_DEFAULTS }; }
+}
+function qrSavePrefs(v) { try { localStorage.setItem("yaap.reviewView", JSON.stringify(v)); } catch (_) {} }
+
+/* ── quick review: one image filling the window, in two modes.
+   "review"   — accept/reject, auto-advances, drains the "To review" queue; ←/→ step without deciding.
+   "approved" — browse the approved images, plus a revert button.
+   Both share the viewer: wheel zooms at the cursor, drag pans, labels and outlines keep their
+   on-screen size at any zoom, and the overlays can be switched off (B boxes, L labels, hold H for
+   the bare image, class chips hide one class). ── */
 async function viewQuickReview() {
   const seq = S.navSeq;
   const p = S.project;
@@ -522,93 +704,253 @@ async function viewQuickReview() {
   }
   if (!queue.length) {
     toast(mode === "approved" ? "No approved images yet." : "Nothing left to review.", "ok");
-    nav("review");
+    nav("overview");
     return;
   }
 
-  let idx = 0, zoom = 1, shownAnnIds = [];
+  const prefs = qrLoadPrefs();
+  const hidden = new Set();            // class ids switched off with the chips — kept from image to image
+  let idx = 0, anns = [], shownAnnIds = [], selId = null, view = null, im = null, drawnScale = 0;
+
+  const svg = () => $(".qr-frame svg");
+  // image pixels per screen pixel at the current zoom
+  function pxScale() {
+    const s = svg(); if (!s) return 1;
+    const m = s.getScreenCTM && s.getScreenCTM();
+    return m && m.a ? 1 / m.a : im.width / (s.clientWidth || im.width);
+  }
+  function draw() {
+    const g = $("#qrAnns"); if (!g) return;
+    drawnScale = pxScale();
+    g.innerHTML = annotationShapesSvg(anns, p.classes, im.width, {
+      fontSize: prefs.labelPx * drawnScale, strokePx: 2, hidden, selected: selId, smallOnTop: true });
+    const del = $("#qrDelete"); if (del) del.disabled = selId == null || mode !== "review";
+  }
+  // labels are sized in image pixels, so they are redrawn when the zoom (not the position) changes
+  function redrawIfScaled() { if (Math.abs(pxScale() - drawnScale) > drawnScale * 0.01) draw(); }
+  function applyView() {
+    const s = svg(); if (!s) return;
+    s.setAttribute("viewBox", `${view.x} ${view.y} ${view.w} ${view.h}`);
+    const lvl = $("#qrZoomLevel"); if (lvl) lvl.textContent = Math.round(im.width / view.w * 100) + "%";
+    redrawIfScaled();
+  }
+  function fit() { view = { x: 0, y: 0, w: im.width, h: im.height }; applyView(); }
+  function zoomAt(f, cx = view.x + view.w / 2, cy = view.y + view.h / 2) {
+    const w = Math.min(im.width, Math.max(im.width / 40, view.w / f));
+    if (w >= im.width) return fit();
+    const k = w / view.w;
+    view = { x: cx - (cx - view.x) * k, y: cy - (cy - view.y) * k, w, h: view.h * k };
+    applyView();
+  }
+  function toImage(e) {
+    const s = svg(), m = s.getScreenCTM && s.getScreenCTM();
+    if (!m) return [view.x + view.w / 2, view.y + view.h / 2];
+    const q = new DOMPoint(e.clientX, e.clientY).matrixTransform(m.inverse());
+    return [q.x, q.y];
+  }
+  function applyPrefs() {
+    const f = $(".qr-frame"); if (!f) return;
+    f.classList.toggle("hide-boxes", !prefs.boxes);
+    f.classList.toggle("hide-labels", !prefs.labels);
+    f.style.setProperty("--ann-fill", prefs.fill);
+    $("#qrBoxes")?.classList.toggle("on", prefs.boxes);
+    $("#qrLabels")?.classList.toggle("on", prefs.labels);
+    qrSavePrefs(prefs);
+  }
+  function peek(on) { $(".qr-frame")?.classList.toggle("peek", on); }
+  function renderChips() {
+    const host = $("#qrClasses"); if (!host) return;
+    const n = {};
+    for (const a of anns) n[a.class_id] = (n[a.class_id] || 0) + 1;
+    host.innerHTML = p.classes.filter(c => n[c.id]).map(c => `
+      <button class="qr-chip ${hidden.has(c.id) ? "off" : ""}" data-c="${c.id}" title="Show / hide this class">
+        <span class="swatch" style="background:${c.color}"></span>${esc(c.name)} <span class="mono">${n[c.id]}</span></button>`).join("")
+      || `<span class="faint">No annotations on this image.</span>`;
+    $$("[data-c]", host).forEach(b => b.onclick = () => {
+      const id = +b.dataset.c;
+      hidden.has(id) ? hidden.delete(id) : hidden.add(id);
+      renderChips(); draw();
+    });
+  }
+  function go(d) {
+    const n = idx + d;
+    if (n < 0 || n >= queue.length) return;
+    idx = n; renderCurrent();
+  }
+  function openEditor() {
+    S.pendingImageId = im.id;
+    S.annotateScope = mode === "approved" ? "approved" : "reviewable";
+    S.warnIfAnnotated = false;
+    nav("annotate");
+  }
+  // remove the selected box right here — the quick fix for an obvious false positive
+  async function removeSelected() {
+    const a = anns.find(x => x.id === selId);
+    if (!a || mode !== "review") return;
+    const rest = anns.filter(x => x.id !== selId).map(x => ({ class_id: x.class_id, kind: x.kind, data: x.data,
+      source: x.source, confidence: x.confidence, origin: x.origin || "", uid: x.uid || null }));
+    try { await API.saveAnnotations(p.id, im.id, rest, anns.map(x => x.id)); }
+    catch (e) {
+      if (e.status === 409) { toast(e.message); return renderCurrent(); }
+      return err(e);
+    }
+    try { anns = await API.annotations(p.id, im.id); } catch (_) { anns = anns.filter(x => x.id !== selId); }
+    shownAnnIds = anns.map(x => x.id);
+    selId = null;
+    const cnt = $("#qrCount"); if (cnt) cnt.textContent = `${anns.length} annotation(s)`;
+    renderChips(); draw();
+  }
 
   function onKey(e) {
     if (e.target.matches("input,textarea,select")) return;
-    if (e.key === "Escape") return $("#qrExit")?.click();
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+    if (k === "Escape") { if (selId != null) { selId = null; return draw(); } return $("#qrExit")?.click(); }
+    if (k === "h") return peek(true);
+    if (k === "b") { prefs.boxes = !prefs.boxes; return applyPrefs(); }
+    if (k === "l") { prefs.labels = !prefs.labels; return applyPrefs(); }
+    if (k === "f" || k === "0") return fit();
+    if (k === "+" || k === "=") return zoomAt(1.25);
+    if (k === "-") return zoomAt(0.8);
+    if (k === "e") return openEditor();
+    if (k === "Delete" || k === "Backspace") { e.preventDefault(); return removeSelected(); }
+    if (k === "ArrowLeft") return go(-1);
+    if (k === "ArrowRight") return go(1);
     if (mode === "review") {
-      const k = e.key.toLowerCase();
       if (k === "a") $("#qrAccept")?.click();
       else if (k === "r") $("#qrReject")?.click();
-    } else {
-      if (e.key === "ArrowLeft") $("#qrPrev")?.click();
-      else if (e.key === "ArrowRight") $("#qrNext")?.click();
     }
   }
+  function onKeyUp(e) { if (e.key.toLowerCase() === "h") peek(false); }
+  const onResize = () => redrawIfScaled();
   window.addEventListener("keydown", onKey);
+  window.addEventListener("keyup", onKeyUp);
+  window.addEventListener("resize", onResize);
   window.addEventListener("hashchange", function cleanup() {
     window.removeEventListener("keydown", onKey);
+    window.removeEventListener("keyup", onKeyUp);
+    window.removeEventListener("resize", onResize);
     window.removeEventListener("hashchange", cleanup);
   });
 
-  function setZoom(z) {
-    zoom = Math.min(4, Math.max(0.5, Math.round(z * 100) / 100));
-    const svg = $(".qr-frame svg");
-    if (svg) svg.style.transform = `scale(${zoom})`;
-    const lvl = $("#qrZoomLevel"); if (lvl) lvl.textContent = Math.round(zoom * 100) + "%";
-  }
-
   async function renderCurrent() {
-    const im = queue[idx];
-    let anns = [];
+    im = queue[idx];
+    anns = [];
     try { anns = await API.annotations(p.id, im.id); } catch (e) { /* show image without overlays */ }
     shownAnnIds = anns.map(a => a.id);
-
-    const shapes = annotationShapesSvg(anns, p.classes, im.width);
-    zoom = 1;
-
-    const actionsHtml = mode === "review" ? `
-      <div class="row" style="margin-top:18px;justify-content:center;gap:16px">
+    selId = null;
+    const flags = (im.review_flags || []).map(f =>
+      `<span class="flag-chip" title="${esc(FLAG_HELP[f] || f)}">${esc(f.replace(/_/g, " "))}</span>`).join("");
+    const nav2 = `
+      <button class="btn" id="qrPrev" ${idx === 0 ? "disabled" : ""} title="Previous image, no decision (←)">←</button>`;
+    const next2 = `
+      <button class="btn" id="qrNext" ${idx === queue.length - 1 ? "disabled" : ""} title="Next image, no decision (→)">→</button>`;
+    const actionsHtml = mode === "review" ? `${nav2}
         <button class="btn danger qr-btn" id="qrReject">✕ Reject <span class="kbd">R</span></button>
-        <button class="btn primary qr-btn" id="qrAccept">✓ Accept <span class="kbd">A</span></button>
-      </div>` : `
-      <div class="row" style="margin-top:18px;justify-content:center;gap:16px">
-        <button class="btn qr-btn" id="qrPrev" ${idx === 0 ? "disabled" : ""} title="Previous (←)">← Prev</button>
-        <button class="btn danger qr-btn" id="qrRevert">↺ Revert to Needs re-annotation</button>
-        <button class="btn qr-btn" id="qrNext" ${idx === queue.length - 1 ? "disabled" : ""} title="Next (→)">Next →</button>
-      </div>`;
+        <button class="btn primary qr-btn" id="qrAccept">✓ Accept <span class="kbd">A</span></button>${next2}`
+      : `${nav2}
+        <button class="btn danger qr-btn" id="qrRevert">↺ Send back for a fix</button>${next2}`;
 
-    $("#stage").innerHTML = `<div class="stage-pad" style="max-width:900px">
-      <div class="row" style="justify-content:space-between;align-items:flex-start">
-        <h1 class="page">${mode === "approved" ? "Approved images" : "Review queue"}</h1>
-        <button class="btn ghost" id="qrExit" title="Back to the project Home (Esc)">⏏ Exit</button>
+    $("#stage").innerHTML = `<div class="qr">
+      <div class="qr-bar">
+        <button class="btn small ghost" id="qrExit" title="Back to the project Home (Esc)">⏏ Exit</button>
+        <b class="qr-title">${mode === "approved" ? "Approved images" : "Review queue"}</b>
+        <span class="sub">${idx + 1} of ${queue.length} · ${esc(im.filename)} · <span id="qrCount">${anns.length} annotation(s)</span></span>
+        <span style="flex:1"></span>
+        <button class="btn small qr-toggle" id="qrBoxes" title="Show / hide boxes and outlines (B)">Boxes <span class="kbd">B</span></button>
+        <button class="btn small qr-toggle" id="qrLabels" title="Show / hide the name tags (L). Hover a box to see its tag while they are hidden.">Labels <span class="kbd">L</span></button>
+        <button class="btn small" id="qrPeek" title="Hold to see the bare image (hold H)">Hold: bare image <span class="kbd">H</span></button>
+        <label class="qr-slider" title="How strongly shapes are filled — 0 leaves only the outline">Fill
+          <input type="range" id="qrFill" min="0" max="0.5" step="0.05" value="${prefs.fill}"></label>
+        <label class="qr-slider" title="Size of the name tags — the same on screen at any zoom">Label size
+          <input type="range" id="qrLabelPx" min="8" max="24" step="1" value="${prefs.labelPx}"></label>
+        <span class="qr-zoom">
+          <button class="btn small" id="qrZoomOut" title="Zoom out (−)">−</button>
+          <span class="mono" id="qrZoomLevel">100%</span>
+          <button class="btn small" id="qrZoomIn" title="Zoom in (+)">+</button>
+          <button class="btn small ghost" id="qrZoomReset" title="Fit the image to the window (F)">Fit</button>
+        </span>
       </div>
-      <p class="sub">${idx + 1} of ${queue.length} · ${esc(im.filename)} · ${anns.length} annotation(s)</p>
+      <div class="qr-classes" id="qrClasses"></div>
       <div class="qr-frame">
         <svg viewBox="0 0 ${im.width} ${im.height}" preserveAspectRatio="xMidYMid meet">
           <image href="${API.imageUrl(p.id, im.id)}" width="${im.width}" height="${im.height}"></image>
-          ${shapes}
+          <g id="qrAnns"></g>
         </svg>
+        ${flags || im.review_note ? `<div class="qr-note">${flags}${im.review_note ? `<span>${esc(im.review_note)}</span>` : ""}</div>` : ""}
       </div>
-      <div class="row" style="justify-content:center;align-items:center;gap:6px;margin-top:10px">
-        <button class="btn small" id="qrZoomOut" title="Zoom out">−</button>
-        <span class="mono" id="qrZoomLevel" style="min-width:42px;text-align:center">100%</span>
-        <button class="btn small" id="qrZoomIn" title="Zoom in">+</button>
-        <button class="btn small ghost" id="qrZoomReset" title="Reset zoom">Fit</button>
+      <div class="qr-actions">
+        <span class="qr-side faint">Scroll to zoom · drag to move · click a box to select it</span>
+        ${actionsHtml}
+        <span class="qr-side" style="justify-content:flex-end">
+          <button class="btn small" id="qrDelete" disabled title="${mode === "review"
+            ? "Remove the selected box (Del)" : "Removing a box would un-approve the image — open the editor instead"}">🗑 Remove box <span class="kbd">Del</span></button>
+          <button class="btn small" id="qrEdit" title="Open this image in the editor (E)">✎ Edit <span class="kbd">E</span></button>
+        </span>
       </div>
-      ${actionsHtml}
     </div>`;
 
-    $("#qrExit").onclick = () => nav("review");
-    $("#qrZoomIn").onclick = () => setZoom(zoom + 0.25);
-    $("#qrZoomOut").onclick = () => setZoom(zoom - 0.25);
-    $("#qrZoomReset").onclick = () => setZoom(1);
-    $(".qr-frame").addEventListener("wheel", e => {
+    view = { x: 0, y: 0, w: im.width, h: im.height };
+    applyPrefs();
+    renderChips();
+    applyView();
+    draw();
+
+    $("#qrExit").onclick = () => nav("overview");
+    $("#qrBoxes").onclick = () => { prefs.boxes = !prefs.boxes; applyPrefs(); };
+    $("#qrLabels").onclick = () => { prefs.labels = !prefs.labels; applyPrefs(); };
+    const pk = $("#qrPeek");
+    pk.onpointerdown = () => peek(true);
+    pk.onpointerup = pk.onpointerleave = () => peek(false);
+    $("#qrFill").oninput = e => { prefs.fill = +e.target.value; applyPrefs(); };
+    $("#qrLabelPx").oninput = e => { prefs.labelPx = +e.target.value; qrSavePrefs(prefs); draw(); };
+    $("#qrZoomIn").onclick = () => zoomAt(1.25);
+    $("#qrZoomOut").onclick = () => zoomAt(0.8);
+    $("#qrZoomReset").onclick = fit;
+    $("#qrEdit").onclick = openEditor;
+    $("#qrDelete").onclick = removeSelected;
+    $("#qrPrev").onclick = () => go(-1);
+    $("#qrNext").onclick = () => go(1);
+
+    const frame = $(".qr-frame");
+    frame.addEventListener("wheel", e => {
       e.preventDefault();
-      setZoom(zoom + (e.deltaY < 0 ? 0.15 : -0.15));
+      zoomAt(e.deltaY < 0 ? 1.2 : 1 / 1.2, ...toImage(e));
     }, { passive: false });
+    frame.addEventListener("dblclick", fit);
+    let drag = null;
+    frame.addEventListener("pointerdown", e => {
+      if (e.button !== 0 || e.target.closest(".qr-note")) return;
+      drag = { x: e.clientX, y: e.clientY, vx: view.x, vy: view.y, k: pxScale(), moved: false,
+               ann: e.target.closest(".ann")?.dataset.ann };
+    });
+    frame.addEventListener("pointermove", e => {
+      if (!drag) return;
+      const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+      if (!drag.moved && Math.hypot(dx, dy) < 4) return;
+      drag.moved = true;
+      frame.classList.add("panning");
+      view.x = Math.min(im.width - view.w * 0.2, Math.max(-view.w * 0.8, drag.vx - dx * drag.k));
+      view.y = Math.min(im.height - view.h * 0.2, Math.max(-view.h * 0.8, drag.vy - dy * drag.k));
+      applyView();
+    });
+    const endDrag = () => {
+      if (!drag) return;
+      frame.classList.remove("panning");
+      if (!drag.moved) {                       // a click: select the box under it, or clear the selection
+        const id = drag.ann ? +drag.ann : null;
+        selId = id != null && id === selId ? null : id;
+        draw();
+      }
+      drag = null;
+    };
+    frame.addEventListener("pointerup", endDrag);
+    frame.addEventListener("pointerleave", () => { if (drag && drag.moved) endDrag(); else drag = null; });
 
     if (mode === "review") {
       $("#qrAccept").onclick = () => decide("approved");
-      $("#qrReject").onclick = () => decide("needs_reannotation");
+      $("#qrReject").onclick = () => decide("fix");
     } else {
-      $("#qrPrev").onclick = () => { if (idx > 0) { idx--; renderCurrent(); } };
-      $("#qrNext").onclick = () => { if (idx < queue.length - 1) { idx++; renderCurrent(); } };
       $("#qrRevert").onclick = () => revert();
     }
   }
@@ -620,10 +962,10 @@ async function viewQuickReview() {
     try { await decideNow(status); } finally { deciding = false; }
   }
   async function decideNow(status) {
-    const im = queue[idx];
+    const cur = queue[idx];
     // Accept approves what was shown — a Bootstrap round may have replaced it meanwhile
     const body = status === "approved" ? { status, expect_annotations: shownAnnIds } : { status };
-    try { await API.patchImage(p.id, im.id, body); }
+    try { await API.patchImage(p.id, cur.id, body); }
     catch (e) {
       if (e.status === 409) { toast(e.message); return renderCurrent(); }
       return err(e);
@@ -631,20 +973,20 @@ async function viewQuickReview() {
     idx++;
     if (idx >= queue.length) {
       toast("Review queue complete!", "ok");
-      nav("review");
+      nav("overview");
       return;
     }
     await renderCurrent();
   }
 
   async function revert() {
-    const im = queue[idx];
-    try { await API.patchImage(p.id, im.id, { status: "needs_reannotation" }); } catch (e) { return err(e); }
-    toast(`"${im.filename}" sent back to Needs re-annotation.`, "ok");
+    const cur = queue[idx];
+    try { await API.patchImage(p.id, cur.id, { status: "fix" }); } catch (e) { return err(e); }
+    toast(`"${cur.filename}" sent back for a fix.`, "ok");
     queue.splice(idx, 1);
     if (!queue.length) {
       toast("No more approved images.", "ok");
-      nav("review");
+      nav("overview");
       return;
     }
     if (idx >= queue.length) idx = queue.length - 1;
@@ -666,7 +1008,47 @@ async function viewClasses() {
       <button class="btn primary" id="clsAdd">Add class</button>
     </div>
     <div id="clsList"></div>
-    <div class="card" id="clsProposals" style="margin-top:16px" hidden></div></div>`;
+    <div class="card" id="clsProposals" style="margin-top:16px" hidden></div>
+    <h2 class="page" style="margin-top:28px;font-size:16px">Labeling guidelines</h2>
+    <p class="sub">Rules that apply to every class — occlusion, truncation, crowds, reflections. Agents read
+      them before every run.</p>
+    <textarea class="input" id="projGuidelines" rows="4" style="width:100%"
+      placeholder="e.g. Label an object if at least a third of it is visible. Don't label reflections.">${esc(p.guidelines || "")}</textarea>
+    <h2 class="page" style="margin-top:28px;font-size:16px">Agents</h2>
+    <p class="sub">What an AI agent connected over MCP may do in this project. Nothing an agent or a model
+      produced is final until it is approved.</p>
+    <div class="card" id="agentPolicy">
+      <label class="field-row">Review
+        <select class="input" data-set="review_mode">
+          <option value="full_review">Agent triages, a person approves</option>
+          <option value="agent_review">Agent triages</option>
+          <option value="model_only">Structural checks only</option></select></label>
+      <label class="field-row" title="With a hosted agent, pictures it looks at are sent to its model provider">What the agent may see
+        <select class="input" data-set="agent_visual_access">
+          <option value="full">Full images</option>
+          <option value="crops_only">Object crops only</option>
+          <option value="off">Nothing — statistics and geometry only</option></select></label>
+      <label class="chk"><input type="checkbox" data-set="agent_can_approve"> Agent may approve images</label>
+      <label class="chk" style="margin-top:6px" title="An agent labels or fixes images and sample-checks them, then marks them “review”. Off: Bootstrap learns only from what you labeled or approved.">
+        <input type="checkbox" data-set="bootstrap_uses_reviewed"> Bootstrap also learns from images an agent marked “review”</label>
+    </div></div>`;
+  $("#projGuidelines").onchange = async e => {
+    try { S.project = await API.updateProject(p.id, { guidelines: e.target.value }); toast("Guidelines saved.", "ok"); }
+    catch (e2) { err(e2); }
+  };
+  $$("#agentPolicy [data-set]").forEach(el => {
+    const key = el.dataset.set, cur = (p.settings || {})[key];
+    if (el.type === "checkbox") el.checked = !!cur; else el.value = cur;
+    el.onchange = async () => {
+      const value = el.type === "checkbox" ? el.checked : el.value;
+      if (key === "agent_can_approve" && value &&
+          !confirm("Let an agent approve images? Approved images go into dataset versions without a person looking at them.")) {
+        el.checked = false; return;
+      }
+      try { S.project = await API.updateProject(p.id, { settings: { [key]: value } }); toast("Saved.", "ok"); }
+      catch (e2) { err(e2); }
+    };
+  });
   let waiting = 0;                       // images with SAM-outlined objects that still need a class
   API.images(p.id).then(ims => { waiting = ims.filter(im => im.proposal_count > 0).length; render(); }).catch(() => {});
 
@@ -678,6 +1060,7 @@ async function viewClasses() {
         <span class="nm" contenteditable spellcheck="false">${esc(c.name)}</span>
         <span class="idx">idx ${i} · key ${i < 9 ? i + 1 : i === 9 ? 0 : "—"}</span>
         <button class="btn ghost small">✕</button>
+        <textarea class="input cls-desc" rows="1" placeholder="What counts as “${esc(c.name)}”, and what doesn't — for annotators and agents">${esc(c.description || "")}</textarea>
       </div>`).join("") || `<div class="empty">No classes yet — add one above.</div>`;
     const box = $("#clsProposals");
     box.hidden = !(waiting && S.project.classes.length);
@@ -695,6 +1078,10 @@ async function viewClasses() {
       $(".nm", row).onblur = async e => {
         try { await API.updateClass(p.id, cid, { name: e.target.textContent.trim() }); refresh(); } catch (e2) { err(e2); }
       };
+      $(".cls-desc", row).onchange = async e => {
+        try { await API.updateClass(p.id, cid, { description: e.target.value }); toast("Description saved.", "ok"); }
+        catch (e2) { err(e2); }
+      };
       $("button", row).onclick = async () => {
         if (!confirm("Delete class and all of its annotations?")) return;
         try { await API.deleteClass(p.id, cid); refresh(); } catch (e2) { err(e2); }
@@ -709,6 +1096,123 @@ async function viewClasses() {
   };
   $("#clsName").onkeydown = e => { if (e.key === "Enter") $("#clsAdd").click(); };
   render();
+}
+
+/* ── activity: jobs + feed ────────────────────────────────────────── */
+const FLAG_HELP = {
+  invalid_geometry: "A shape is outside the image or has no size",
+  agent_doubt: "An agent was unsure — see its note",
+  overlap_dup: "Two shapes of one class on the same object",
+  low_conf: "A prediction with low confidence",
+  count_outlier: "Far more or fewer objects than usual",
+  size_outlier: "An object far larger or smaller than usual for its class",
+  below_min_size: "An object smaller than its class's size floor",
+  edge_truncated: "A shape touches the image border",
+  model_disagree: "Two models disagreed",
+  box_mask_mismatch: "The box and the mask disagree",
+};
+const JOB_LABEL = { autolabel: "Auto-label", find_all: "Find all", find_proposals: "Find all (outlines)",
+                    bootstrap: "Bootstrap", score: "Uncertainty ranking", train: "Training" };
+async function viewActivity() {
+  const seq = S.navSeq, p = S.project;
+  const when = t => t ? new Date(t + "Z").toLocaleString() : "";
+  async function load() {
+    let jobs, events;
+    try { [jobs, events] = await Promise.all([API.allJobs(p.id), API.activity(p.id)]); } catch (e) { return err(e); }
+    if (seq !== S.navSeq) return;
+    const open = new Set($$("#jobList details[open]").map(d => d.dataset.id));
+    $("#actBody").innerHTML = `<div id="jobList">${jobs.jobs.map(j => `
+        <details class="card job-row" data-id="${j.id}" ${open.has(String(j.id)) ? "open" : ""}>
+          <summary>
+            <span class="job-st ${j.status}">${j.status.replace("_", " ")}</span>
+            <b>${esc(JOB_LABEL[j.type] || j.type)}</b> <span class="mono">#${j.id}</span>
+            <span class="chip mono">${j.processed}/${j.total}</span>
+            ${j.actor === "agent" ? `<span class="src-agent">${esc(j.agent || "agent")}</span>` : ""}
+            <span class="sub" style="margin:0 0 0 auto">${when(j.created_at)}</span>
+            ${["queued", "running"].includes(j.status) ? `<button class="btn small" data-cancel="${j.id}">Cancel</button>` : ""}
+            ${j.can_rollback ? `<button class="btn small ghost" data-rollback="${j.id}" title="Undo this run's annotations">Roll back</button>` : ""}
+          </summary>
+          ${j.error ? `<div class="sub" style="color:var(--danger,#E5484D)">${esc(j.error)}</div>` : ""}
+          <pre class="mono job-detail">${esc(JSON.stringify({ params: j.params, result: { ...j.result, labeled_image_ids: undefined } }, null, 1))}</pre>
+        </details>`).join("") || `<div class="empty">No jobs yet — run Auto-label, or connect an agent.</div>`}</div>
+      <h2 class="page" style="margin-top:28px;font-size:16px">Feed</h2>
+      <div class="card" id="evList">${events.events.map(e => `
+        <div class="ev-row"><span class="mono sub" style="margin:0">${when(e.created_at)}</span>
+          <span class="ev-actor ${e.actor}">${e.actor}</span> ${esc(e.message)}</div>`).join("")
+        || `<div class="empty">Nothing yet.</div>`}</div>`;
+    $$("[data-cancel]").forEach(b => b.onclick = async ev => {
+      ev.preventDefault();
+      try { await API.cancelJob(p.id, +b.dataset.cancel); load(); } catch (e) { err(e); }
+    });
+    $$("[data-rollback]").forEach(b => b.onclick = async ev => {
+      ev.preventDefault();
+      if (!confirm(`Roll back job #${b.dataset.rollback}? Its annotations are removed; edits made since are kept.`)) return;
+      try {
+        const r = await API.rollbackJob(p.id, +b.dataset.rollback);
+        toast(`Rolled back: ${r.removed} removed, ${r.restored} restored` +
+              (r.kept_later_edits ? `, ${r.kept_later_edits} kept (edited since)` : "") + ".", "ok", 8000);
+        load();
+      } catch (e) { err(e); }
+    });
+  }
+  $("#stage").innerHTML = `<div class="stage-pad" style="max-width:900px">
+    <h1 class="page">Activity</h1>
+    <p class="sub">Every model run in this project — started by you or by an agent — and what happened.
+      A finished run can be rolled back: the annotations it added are removed, the ones it replaced
+      come back, and anything edited since is kept.</p>
+    <div class="card" id="covCard" style="margin-bottom:12px">
+      <b>Where this project stands</b>
+      <div id="covBody" class="sub" style="margin:6px 0 0">Loading…</div></div>
+    <div class="card" id="fbCard">
+      <b>Tell the agent what's wrong</b>
+      <p class="sub" style="margin:4px 0 8px">Short remarks about labels you had to fix — it tunes prompts, class
+        descriptions and the next Bootstrap round from these and from your corrections.</p>
+      <div class="row" style="gap:8px;align-items:flex-start">
+        <select class="input" id="fbClass" style="max-width:170px"><option value="">Any class</option>
+          ${p.classes.map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join("")}</select>
+        <textarea class="input" id="fbText" rows="2" maxlength="500" style="flex:1"
+          placeholder="e.g. USB boxes should include the sticker · misses 40_pins when the board is rotated"></textarea>
+        <button class="btn primary" id="fbSend">Send</button></div>
+      <div id="fbStats" class="sub" style="margin:10px 0 0"></div></div>
+    <div id="actBody" style="margin-top:20px"></div></div>`;
+  async function loadCoverage() {
+    try {
+      const c = await API.coverage(p.id);
+      const who = { agent: "agent", person: "you", nobody: "" }[c.who] || "";
+      $("#covBody").innerHTML = `<div style="margin-bottom:8px"><b>${who ? who + ": " : ""}</b>${esc(c.next_step)}</div>
+        <table class="fb-table"><tr><th>Class</th><th>Labeled by</th><th>Your images</th><th>Machine objects</th>
+        <th>Missing on</th></tr>${c.classes.map(x => `<tr><td>${esc(x.class)}</td>
+          <td>${x.state === "needs_your_labels" ? "<b>you only — needs your labels</b>" : esc(x.labeled_by)}</td>
+          <td>${x.your_images}</td><td>${Object.values(x.machine_objects).reduce((a, b) => a + b, 0)}</td>
+          <td>${x.images_missing_it == null ? "–" : x.images_missing_it + " image(s)"}</td></tr>`).join("")}</table>`;
+    } catch (_) { $("#covBody").textContent = ""; }
+  }
+  async function loadFeedback() {
+    try {
+      const f = await API.feedback(p.id);
+      const rows = f.classes.filter(c => c.machine_objects || c.missed_by_machine);
+      $("#fbStats").innerHTML = (rows.length ? `<table class="fb-table"><tr><th>Class</th><th>Machine objects</th>
+        <th>Kept</th><th>Adjusted</th><th>Other class</th><th>Deleted</th><th>Missed</th></tr>${rows.map(c => `
+        <tr><td>${esc(c.class)}</td><td>${c.machine_objects}</td><td>${c.kept}</td><td>${c.adjusted}</td>
+        <td>${c.relabeled}</td><td>${c.deleted}</td><td>${c.missed_by_machine}</td></tr>`).join("")}</table>`
+        : "Corrections show up here once you've reviewed images a model or agent labeled.") +
+        (f.remarks.length ? `<div style="margin-top:8px">${f.remarks.slice(0, 5).map(r =>
+          `<div class="ev-row"><span class="ev-actor ${r.actor}">${r.actor}</span>${r.class ? `<b>${esc(r.class)}</b> ` : ""}${esc(r.text)}</div>`).join("")}</div>` : "");
+    } catch (_) {}
+  }
+  $("#fbSend").onclick = async () => {
+    const text = $("#fbText").value.trim();
+    if (!text) return;
+    try {
+      await API.sendRemark(p.id, { text, class_id: $("#fbClass").value ? +$("#fbClass").value : null });
+      $("#fbText").value = ""; toast("Sent — the agent reads it next time it runs.", "ok");
+      loadFeedback(); loadCoverage(); load();
+    } catch (e) { err(e); }
+  };
+  loadFeedback();
+  loadCoverage();
+  await load();
+  S.jobPoll = setInterval(load, 4000);
 }
 
 /* ── annotate ─────────────────────────────────────────────────────── */
@@ -736,7 +1240,7 @@ async function viewAnnotate() {
       S.annotateScope = null;
       $("#stage").innerHTML = `<div class="stage-pad"><div class="empty">
         No images to annotate. <br><br>
-        <button class="btn primary" onclick="nav('review')">Return to Home</button></div></div>`;
+        <button class="btn primary" onclick="nav('overview')">Return to Overview</button></div></div>`;
       return;
     }
     S.images = scoped;
@@ -749,7 +1253,7 @@ async function viewAnnotate() {
   let uncOn = false;
   try { uncOn = hasScores && localStorage.getItem("yaap.uncertainFirst") === "1"; } catch (_) {}
   if (uncOn) {
-    const unchecked = ["unannotated", "auto-annotated", "review"];
+    const unchecked = ["new", "auto", "ready"];
     const ranked = S.images.filter(im => im.uncertainty != null && unchecked.includes(im.status))
       .sort((a, b) => b.uncertainty - a.uncertainty);
     const rest = S.images.filter(im => !ranked.includes(im));
@@ -822,7 +1326,7 @@ async function viewAnnotate() {
               : `<h4>Classes <span class="kbd">1–9, 0</span></h4><div class="ed-classes" id="edClasses"></div>
                  <h4>Annotations</h4><div class="ed-anns" id="edAnns"></div>
                  <button class="btn small ghost" id="edMarkEmpty" style="width:100%;margin-top:8px"
-                   title="No objects in this image — mark it empty so it stops showing as unannotated">∅ Mark empty</button>`}
+                   title="No objects in this image — approve it as empty, so it counts as checked background">∅ Mark empty</button>`}
       <div class="ed-nav">
         <button class="btn" id="prevImg" title="Previous (←)">←</button>
         <span class="chip mono" id="imgPos" style="align-self:center"></span>
@@ -1170,7 +1674,7 @@ async function viewAnnotate() {
   let baseline = new Map();   // id → that annotation as last loaded/saved (the base of a 3-way merge)
   const annKey = a => JSON.stringify([a.class_id, a.kind, a.data]);
   const toBody = a => ({ class_id: a.class_id, kind: a.kind, data: a.data, source: a.source,
-                         confidence: a.confidence, origin: a.origin || "" });
+                         confidence: a.confidence, origin: a.origin || "", uid: a.uid || null });
   function setBaseline(anns) {
     serverIds = anns.map(a => a.id);
     baseline = new Map(anns.map(a => [a.id, annKey(a)]));
@@ -1216,11 +1720,16 @@ async function viewAnnotate() {
     const saved = r && Array.isArray(r.annotations) ? r.annotations : null;
     if (saved && im === editingImage) {
       setBaseline(saved);
-      if (saved.length === sent.length) sent.forEach((a, i) => { a.id = saved[i].id; });   // same order as sent
+      // same order as sent; the server decides who an annotation belongs to (an edited prediction is yours)
+      if (saved.length === sent.length) sent.forEach((a, i) => {
+        const s = saved[i];
+        a.id = s.id; a.uid = s.uid; a.source = s.source; a.confidence = s.confidence;
+        a.source_model = s.source_model; a.source_agent = s.source_agent;
+      });
     }
     if (r?.dropped_unknown_class) await classDeletedElsewhere(im, r.dropped_unknown_class);
     im.annotation_count = saved ? saved.length : sent.length;
-    im.status = r?.status || (sent.length ? "annotated" : "unannotated");
+    im.status = r?.status || (sent.length ? "labeled" : "new");
     if (gen !== editGen) return "stale";
     dirty = false; setSaveState("saved", "saved");
     return "saved";
@@ -1280,20 +1789,17 @@ async function viewAnnotate() {
       toast(`Your last changes to “${editingImage?.filename}” could not be saved.`, "err", 12000);
   };
 
-  // Shared by the Exit button, the Home/brand nav, and running past the last
-  // image with Next: save whatever's pending, then land on the project's Home
-  // dashboard. No status change needed here — save() above already leaves a
-  // finished image as "annotated", which is exactly the status that puts it
-  // in "To review" (qcMatch). Setting it to "review" here would be wrong: that
-  // status means "flagged for re-annotation" (the Reject button), so doing it
-  // on a normal exit used to mislabel perfectly fine images as rejected.
-  async function leaveAnnotator() {
+  // Shared by the Exit button, the rail and running past the last image with Next: save whatever's pending, then
+  // land on `where` (default: the project's Overview). No status change needed here — save() above already leaves a
+  // finished image as "labeled", which puts it in "To review" (qcMatch). Sending it to "fix" here would be wrong:
+  // that status is what the Reject button means.
+  async function leaveAnnotator(where) {
     labelPendingShape();
     if (!(await save()) &&
         !confirm("Your latest changes to this image could not be saved (is the server running?). Leave anyway and lose them?"))
       return;
     S.beforeLeave = null;
-    nav("review");   // the project's Home dashboard, not the global projects list
+    nav(typeof where === "string" ? where : "overview");   // the project's Overview, not the global projects list
   }
   S.onLeaveAnnotate = leaveAnnotator;
   $("#edExit").onclick = leaveAnnotator;
@@ -1315,7 +1821,7 @@ async function viewAnnotate() {
     $("#edFn").textContent = im.filename;
     $("#imgPos").textContent = `${S.curImage + 1}/${S.images.length}`;
     const warnEl = $("#edAnnotatedWarn");
-    if (warnEl) warnEl.hidden = !(warnIfAnnotated && im.status !== "unannotated");
+    if (warnEl) warnEl.hidden = !(warnIfAnnotated && im.status !== "new");
     let el, anns;
     try {
       [el, anns] = await Promise.all([
@@ -1366,7 +1872,7 @@ async function viewAnnotate() {
     btn.textContent = im.status === "approved" ? "✓ Approved" : "✓ Approve";
     btn.classList.toggle("primary", im.status === "approved");
   }
-  const unflagged = () => editor.anns.length ? "annotated" : "unannotated";   // clearing a flag
+  const unflagged = () => editor.anns.length ? "labeled" : "new";   // clearing a flag
   $("#edApprove") && ($("#edApprove").onclick = async e => {
     const im = S.images[S.curImage], btn = e.currentTarget;
     if (btn.disabled) return;
@@ -1382,18 +1888,18 @@ async function viewAnnotate() {
   function renderReject() {
     const im = S.images[S.curImage];
     const btn = $("#edReject"); if (!btn) return;
-    btn.textContent = im.status === "needs_reannotation" ? "✕ Rejected" : "✕ Reject";
-    btn.classList.toggle("danger", im.status === "needs_reannotation");
+    btn.textContent = im.status === "fix" ? "✕ Rejected" : "✕ Reject";
+    btn.classList.toggle("danger", im.status === "fix");
   }
   $("#edReject") && ($("#edReject").onclick = async e => {
     const im = S.images[S.curImage], btn = e.currentTarget;
     if (btn.disabled) return;
     btn.disabled = true;
     try {
-      const next = im.status === "needs_reannotation" ? unflagged() : "needs_reannotation";
+      const next = im.status === "fix" ? unflagged() : "fix";
       im.status = (await API.patchImage(p.id, im.id, { status: next })).status;
       renderApprove(); renderReject(); renderMarkEmpty();
-      toast(im.status === "needs_reannotation" ? "Flagged for re-annotation." : "Rejection cleared.", "ok");
+      toast(im.status === "fix" ? "Flagged for re-annotation." : "Rejection cleared.", "ok");
     } catch (e2) { err(e2); }
     btn.disabled = false;
   });
@@ -1403,18 +1909,18 @@ async function viewAnnotate() {
     const btn = $("#edMarkEmpty"); if (!btn) return;
     // live anns count, not just im.status — the moment something is drawn it's
     // no longer empty, even before the debounced save confirms it server-side
-    const isEmpty = im.status === "empty" && editor.anns.length === 0;
+    const isEmpty = im.status === "approved" && editor.anns.length === 0;
     btn.textContent = isEmpty ? "∅ Marked empty — undo" : "∅ Mark empty";
     btn.classList.toggle("primary", isEmpty);
   }
   $("#edMarkEmpty") && ($("#edMarkEmpty").onclick = async () => {
     const im = S.images[S.curImage];
-    if (im.status === "empty") {
-      try { await API.patchImage(p.id, im.id, { status: "unannotated" }); }
+    if (im.status === "approved" && editor.anns.length === 0) {
+      try { await API.patchImage(p.id, im.id, { status: "new" }); }
       catch (e) { return err(e); }
-      im.status = "unannotated";
+      im.status = "new";
       renderApprove(); renderReject(); renderMarkEmpty();
-      toast("Empty flag cleared.", "ok");
+      toast("Empty mark cleared.", "ok");
       return;
     }
     if (editor.anns.length &&
@@ -1427,11 +1933,11 @@ async function viewAnnotate() {
     try {
       while (saving) await saving;
       await API.saveAnnotations(p.id, im.id, []);
-      await API.patchImage(p.id, im.id, { status: "empty" });
+      await API.patchImage(p.id, im.id, { status: "approved" });
     } catch (e) { return err(e); }
     setBaseline([]); dirty = false; editGen++;
     const st = $("#saveState"); st.textContent = "saved"; st.className = "savestate saved";
-    im.annotation_count = 0; im.status = "empty";
+    im.annotation_count = 0; im.status = "approved";
     renderApprove(); renderReject(); renderMarkEmpty(); renderAnnList();
     toast("Marked as empty — no objects to annotate.", "ok");
   });
@@ -1471,7 +1977,8 @@ async function viewAnnotate() {
         <span class="swatch" style="background:${c.color || "#888"}"></span>
         <button class="relabel" data-i="${i}" title="Change label">${esc(c.name || "?")} ▾</button>
         <span class="kind">${a.kind === "bbox" ? "box" : "poly"}</span>
-        ${a.source === "model" ? `<span class="src-model">model ${Math.round(a.confidence * 100)}%</span>` : ""}
+        ${a.source === "model" ? `<span class="src-model" title="${esc(a.source_model || "")}">model ${Math.round(a.confidence * 100)}%</span>` : ""}
+        ${a.source === "agent" ? `<span class="src-agent" title="${esc(a.source_model ? "first drawn by " + a.source_model : "")}">${esc(a.source_agent || "agent")}</span>` : ""}
         <button class="rm" title="Remove">✕</button></div>`;
     }).join("") || `<div class="empty" style="padding:16px;border:none">Draw with <span class="kbd">B</span>${p.task_type !== "detect" ? " or <span class='kbd'>P</span>" : ""}</div>`;
     host.onclick = e => {
@@ -1537,8 +2044,17 @@ async function viewAutolabel() {
     ...(models.rfdetr_available ? models.rfdetr : []).map(m => `<option value="${m}">${m} (RF-DETR)</option>`),
   ].join("");
 
-  $("#stage").innerHTML = `<div class="stage-pad" style="max-width:680px">
+  $("#stage").innerHTML = `<div class="stage-pad" style="max-width:860px">
     <h1 class="page">Auto-label</h1>
+    <div class="row tab-bar" id="alTabs">
+      <button class="btn small" data-tab="bootstrap">⚡ Bootstrap</button>
+      <button class="btn small" data-tab="model">▶ Run a model</button>
+      <button class="btn small" data-tab="sam">✦ SAM 3</button>
+      <button class="btn small" data-tab="active">↕ Active learning</button>
+      <button class="btn small" data-tab="weights">⬆ Weights</button>
+      <button class="btn small tab-red" data-tab="agent" title="An AI agent may look at your pictures — they can leave this machine">🤖 Agent</button>
+    </div>
+    <div class="al-pane" data-pane="bootstrap">
     <h3 class="sect">Bootstrap — label a few, YAAP labels the rest</h3>
     <div class="card" id="bsCard">
       <p class="sub" style="margin-top:0">Label about 10 images by hand. Bootstrap trains a small model on them
@@ -1559,9 +2075,9 @@ async function viewAutolabel() {
               title="Boxes on the same object are kept once: the same class overlapping by IoU 0.5 or more, or any class overlapping by at least this value. The higher score wins; a box that is already on the image always wins. 1 = keep everything."></div>
         </div>
         <label class="fld"><input type="checkbox" id="bsRefresh" checked> Also re-label images whose predictions
-          nobody has reviewed yet (auto-annotated) with the new model</label>
+          nobody has reviewed yet (<i>auto</i>) with the new model</label>
         <label class="fld"><input type="checkbox" id="bsRejected" checked> Also re-label rejected images
-          (<i>Needs re-annotation</i>) with the new model — only boxes a model made are replaced</label>
+          (<i>Needs fix</i>) with the new model — only boxes a model made are replaced</label>
         <label class="fld"><input type="checkbox" id="bsOther"> Also replace predictions made by SAM
           (<i>Find all</i>) or <i>Run a model</i> — off: a round only replaces its own earlier guesses
           (an early round is often worse than SAM)</label>
@@ -1572,6 +2088,8 @@ async function viewAutolabel() {
       </div>
       <div id="bsProgress"></div>
     </div>
+    </div>
+    <div class="al-pane" data-pane="model" hidden>
     <h3 class="sect">Run a model</h3>
     <p class="sub">Run a YOLO${(models.rtdetr || []).length ? ", RT-DETR" : ""}${models.rfdetr_available ? " or RF-DETR" : ""} model over your images and
       turn its predictions into editable annotations. Model output is marked
@@ -1603,6 +2121,8 @@ async function viewAutolabel() {
     </div>
     <div id="alPreview"></div>
     ${p.task_type === "classify" ? "" : `
+    </div>
+    <div class="al-pane" data-pane="sam" hidden>
     <h3 class="sect">Find all by concept — SAM 3</h3>
     <div class="card">
       <p class="sub" style="margin-top:0">Type what to look for (e.g. “USB port”) and SAM 3 finds every instance across
@@ -1647,6 +2167,8 @@ async function viewAutolabel() {
         <span class="chip warn" id="faNoClass" hidden>Add a class first — or use Generic</span>
       </div>
     </div>`}
+    </div>
+    <div class="al-pane" data-pane="active" hidden>
     <h3 class="sect">Active learning — most informative images first</h3>
     <div class="card">
       <p class="sub" style="margin-top:0">Rank the images you haven't labeled by how unsure a model is about them, then switch
@@ -1655,11 +2177,56 @@ async function viewAutolabel() {
       <div class="row" style="gap:10px"><button class="btn primary" id="rkGo">Rank unlabeled images</button>
         <span class="chip mono" id="rkState"></span></div>
     </div>
+    </div>
+    <div class="al-pane" data-pane="weights" hidden>
     <h3 class="sect">Bring your own weights</h3>
     <div class="card row">
       <input type="file" id="wtFile" accept=".pt" class="input" style="flex:1">
       <button class="btn" id="wtGo">Upload .pt</button>
+    </div>
+    </div>
+    <div class="al-pane" data-pane="agent" hidden>
+      <div class="card tab-red-card">
+        <h3 class="sect" style="margin-top:0;color:var(--red)">🤖 An AI agent runs this — pictures may leave your machine</h3>
+        <p class="sub" style="margin-bottom:12px">An agent (Claude Code or another MCP client) can label, check and route images
+          for you: it plans and checks, YAAP executes and records every change, <b>you approve</b>. With a hosted agent,
+          every picture it asks to look at is sent to its model provider. Everything else in YAAP stays local, so this
+          is marked like Colab training. Limit what it may see under <a href="#/p/${p.id}/classes">Classes → Agents</a>
+          (full images, object crops only, or nothing).</p>
+        <div id="alAgentNext" class="sub" style="margin:0 0 12px">Loading where this project stands…</div>
+        <label class="fld" style="margin-top:0">Connect it (once)</label>
+        <pre class="logbox" style="max-height:none">YAAP_MCP=1 docker compose up -d --build
+claude mcp add --transport http yaap http://127.0.0.1:8811/mcp</pre>
+        <label class="fld">Then, in Claude Code</label>
+        <pre class="logbox" style="max-height:none">/mcp__yaap__auto_annotate ${p.id}          next step of the automatic workflow
+/mcp__yaap__annotate_dataset ${p.id}       label a project and triage the result
+/mcp__yaap__review_flagged ${p.id}         go through the flagged images</pre>
+        <div class="row" style="gap:10px;margin-top:12px">
+          <a class="btn small" href="#/p/${p.id}/activity">☰ Jobs and activity</a>
+          <a class="btn small" href="#/p/${p.id}/review">✓ Review what it did</a>
+        </div>
+      </div>
     </div></div>`;
+
+  function setAlTab(tab) {
+    S.alTab = tab;
+    $$("#alTabs [data-tab]").forEach(b => {
+      const on = b.dataset.tab === tab;
+      b.classList.toggle("primary", on);
+      b.classList.toggle("ghost", !on);
+    });
+    $$(".al-pane").forEach(el => { el.hidden = el.dataset.pane !== tab; });
+    if (tab === "agent") loadAgentNext();
+  }
+  async function loadAgentNext() {
+    try {
+      const c = await API.coverage(p.id);
+      const who = { agent: "the agent", person: "you", nobody: "nobody" }[c.who] || "";
+      $("#alAgentNext").innerHTML = `<b>Next step${who ? ` (${who})` : ""}:</b> ${esc(c.next_step)}`;
+    } catch (_) { $("#alAgentNext").textContent = ""; }
+  }
+  $$("#alTabs [data-tab]").forEach(b => b.onclick = () => setAlTab(b.dataset.tab));
+  setAlTab(["bootstrap", "model", "sam", "active", "weights", "agent"].includes(S.alTab) ? S.alTab : "bootstrap");
 
   $("#alGo").onclick = async () => {
     const btn = $("#alGo"); btn.disabled = true;
@@ -1668,7 +2235,7 @@ async function viewAutolabel() {
     try {
       const imgs = await API.images(p.id), scope = $("#alScope").value;
       const ids = scope === "unannotated" ? imgs.filter(i => !i.annotation_count).map(i => i.id)
-        : scope === "rejected" ? imgs.filter(i => i.status === "needs_reannotation").map(i => i.id) : [];
+        : scope === "rejected" ? imgs.filter(i => i.status === "fix").map(i => i.id) : [];
       if (scope !== "all" && !ids.length) {          // an empty list would mean "all images"
         $("#alStatus").textContent = ""; btn.disabled = false;
         return toast(scope === "rejected" ? "No rejected images." : "Every image already has annotations.");
@@ -1766,12 +2333,12 @@ async function viewAutolabel() {
   function renderBsState() {
     const refresh = $("#bsRefresh").checked, rejected = $("#bsRejected").checked, last = bs.last;
     const other = $("#bsOther").checked;
-    const targets = bs.unannotated + (refresh ? bs.unreviewed + (other ? bs.other_unreviewed || 0 : 0) : 0) +
+    const targets = bs.new + (refresh ? bs.unreviewed + (other ? bs.other_unreviewed || 0 : 0) : 0) +
       (rejected ? bs.rejected + (other ? bs.other_rejected || 0 : 0) : 0);
     const otherN = (bs.other_unreviewed || 0) + (bs.other_rejected || 0);
     $("#bsStats").innerHTML = `
       <span><b>${bs.labeled}</b> labeled image${bs.labeled === 1 ? "" : "s"} to learn from${bs.background ? ` + ${bs.background} empty` : ""}</span>
-      <span><b>${bs.unannotated}</b> unlabeled</span>
+      <span><b>${bs.new}</b> unlabeled</span>
       ${bs.unreviewed ? `<span><b>${bs.unreviewed}</b> with unreviewed predictions${refresh ? " — get the new model's" : " — kept"}</span>` : ""}
       ${bs.rejected ? `<span><b>${bs.rejected}</b> rejected${rejected ? " — get the new model's" : " — kept for you to fix"}</span>` : ""}
       ${otherN ? `<span><b>${otherN}</b> with predictions from SAM / Run a model${other && (refresh || rejected) ? " — get the new model's" : " — kept"}</span>` : ""}
@@ -1947,7 +2514,7 @@ async function renderAlPreviewGrid(p, jid) {
 
   const card = im => {
     const shapes = annotationShapesSvg(im.annotations, p.classes, im.width);
-    const approved = im.status === "review";
+    const approved = im.status === "ready";
     return `<div class="al-card ${approved ? "approved" : ""}" data-id="${im.id}">
       <div class="al-frame"><svg viewBox="0 0 ${im.width} ${im.height}" preserveAspectRatio="xMidYMid meet">
         <image href="${API.imageUrl(p.id, im.id)}" width="${im.width}" height="${im.height}"></image>
@@ -1965,35 +2532,45 @@ async function renderAlPreviewGrid(p, jid) {
     </div>`;
   };
 
-  $("#alPreview").innerHTML = `
-    <div class="row" style="align-items:center;justify-content:space-between;margin-top:20px">
-      <h3 class="sect" style="margin:0">Review auto-labeled images (${data.images.length})</h3>
-      <button class="btn primary small" id="alApproveAll">✓ Approve all → To review</button>
-    </div>
-    <div class="al-grid">${data.images.map(card).join("")}</div>`;
+  let page = Math.min(S.alPage || 0, pageCount(data.images.length) - 1);
+  const draw = () => {
+    S.alPage = page;
+    $("#alPreview").innerHTML = `
+      <div class="row" style="align-items:center;justify-content:space-between;margin-top:20px">
+        <h3 class="sect" style="margin:0">Review auto-labeled images (${data.images.length})</h3>
+        <button class="btn primary small" id="alApproveAll">✓ Approve all → To review</button>
+      </div>
+      <div id="alPagerTop"></div>
+      <div class="al-grid">${pageSlice(data.images, page).map(card).join("")}</div>
+      <div id="alPagerBot"></div>`;
+    const gotoPage = n => { page = n; draw(); $("#alPreview").scrollIntoView(); };
+    mountPager($("#alPagerTop"), data.images.length, page, gotoPage);
+    mountPager($("#alPagerBot"), data.images.length, page, gotoPage);
 
-  $$("[data-approve]", $("#alPreview")).forEach(btn => btn.onclick = async () => {
-    const iid = +btn.dataset.approve;
-    try { await API.patchImage(p.id, iid, { status: "review" }); } catch (e) { return err(e); }
-    const im = data.images.find(x => x.id === iid);
-    if (im) im.status = "review";
-    btn.closest(".al-card").classList.add("approved");
-    btn.textContent = "✓ Approved"; btn.classList.add("primary"); btn.disabled = true;
-    toast("Approved — moved to the To review queue.", "ok");
-  });
+    $$("[data-approve]", $("#alPreview")).forEach(btn => btn.onclick = async () => {
+      const iid = +btn.dataset.approve;
+      try { await API.patchImage(p.id, iid, { status: "ready" }); } catch (e) { return err(e); }
+      const im = data.images.find(x => x.id === iid);
+      if (im) im.status = "ready";
+      btn.closest(".al-card").classList.add("approved");
+      btn.textContent = "✓ Approved"; btn.classList.add("primary"); btn.disabled = true;
+      toast("Approved — moved to the To review queue.", "ok");
+    });
 
-  $$("[data-open]", $("#alPreview")).forEach(a => a.onclick = () => { S.pendingImageId = +a.dataset.open; });
+    $$("[data-open]", $("#alPreview")).forEach(a => a.onclick = () => { S.pendingImageId = +a.dataset.open; });
 
-  $("#alApproveAll").onclick = async () => {
-    const pending = data.images.filter(im => im.status !== "review");
-    if (!pending.length) return toast("Everything here is already approved.", "");
-    if (!confirm(`Approve all ${pending.length} remaining auto-labeled image(s)? They'll move to the To review queue.`)) return;
-    try { await Promise.all(pending.map(im => API.patchImage(p.id, im.id, { status: "review" }))); }
-    catch (e) { return err(e); }
-    pending.forEach(im => { im.status = "review"; });
-    await renderAlPreviewGrid(p, jid);
-    toast(`Approved ${pending.length} image(s).`, "ok");
+    $("#alApproveAll").onclick = async () => {
+      const pending = data.images.filter(im => im.status !== "ready");
+      if (!pending.length) return toast("Everything here is already approved.", "");
+      if (!confirm(`Approve all ${pending.length} remaining auto-labeled image(s)? They'll move to the To review queue.`)) return;
+      try { await Promise.all(pending.map(im => API.patchImage(p.id, im.id, { status: "ready" }))); }
+      catch (e) { return err(e); }
+      pending.forEach(im => { im.status = "ready"; });
+      await renderAlPreviewGrid(p, jid);
+      toast(`Approved ${pending.length} image(s).`, "ok");
+    };
   };
+  draw();
 }
 
 /* ── generate (preprocess + augment + version) ────────────────────── */
@@ -2010,6 +2587,7 @@ const AUG_DEFS = [
 async function viewGenerate() {
   const p = S.project;
   $("#stage").innerHTML = `<div class="stage-pad" style="max-width:760px">
+    ${groupTabs(DATASET_TABS, "generate")}
     <h1 class="page">Generate dataset version</h1>
     <p class="sub">Creates a frozen, ultralytics-ready snapshot: split into train/val/test,
       preprocessed, augmented (train split only — val/test always stay clean) and packaged
@@ -2222,6 +2800,7 @@ function healthHtml(h, task) {
 async function viewVersions() {
   const p = S.project;
   $("#stage").innerHTML = `<div class="stage-pad" style="max-width:820px">
+    ${groupTabs(DATASET_TABS, "versions")}
     <h1 class="page">Versions</h1>
     <p class="sub">Frozen datasets in ultralytics layout. Download the zip or train on it directly
       from the Train tab — the folder path inside <span class="mono">data/</span> is shown per version.</p>
@@ -2394,6 +2973,7 @@ async function viewTrain() {
     || `<option value="">No versions yet — use Generate</option>`;
 
   $("#stage").innerHTML = `<div class="stage-pad" style="max-width:820px">
+    ${groupTabs(TRAIN_TABS, "train")}
     <h1 class="page">Train</h1>
     <p class="sub">Three ways to train a model from a generated version: locally through this app, on a
       remote GPU machine over SSH, or on Google's free GPUs via Colab.</p>
@@ -2798,6 +3378,7 @@ async function viewTestModel() {
   ].join("");
 
   $("#stage").innerHTML = `<div class="stage-pad" style="max-width:980px">
+    ${groupTabs(TRAIN_TABS, "testmodel")}
     <h1 class="page">Test model</h1>
     <p class="sub">Pick a dataset version and a model — its own trained job, an uploaded
       weights file, or a pretrained alias — and run it over that version's test-split
@@ -2813,7 +3394,7 @@ async function viewTestModel() {
         <div><label class="fld">IoU threshold</label>
           <input class="input" id="tmIou" type="number" min="0.05" max="0.95" step="0.05" value="0.5"></div>
         <div><label class="fld">Images to test</label>
-          <input class="input" id="tmLimit" type="number" min="1" max="100" value="20"></div>
+          <input class="input" id="tmLimit" type="number" min="1" max="100" value="50"></div>
       </div>
       <div class="row" style="margin-top:16px">
         <button class="btn primary" id="tmGo" ${ready.length ? "" : "disabled"}>▶ Run test</button>

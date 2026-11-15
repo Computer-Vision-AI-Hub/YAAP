@@ -19,7 +19,10 @@ that cannot send data to third-party services:
   folders under `data/` - Delete the folder, and the data is gone.
 - **The web UI binds to `127.0.0.1` by default** — local host - not reachable from the network.
 - The only optional outbound traffic is ultralytics downloading model weights
-  (e.g. `sam3.pt`, `yolo26n.pt`) the first time you use them. 
+  (e.g. `sam3.pt`, `yolo26n.pt`) the first time you use them.
+- **AI agents are optional and off by default** (`YAAP_MCP=1` turns the `/mcp` endpoint on). With a *hosted* agent
+  such as Claude Code, the pictures it asks to look at are sent to its model provider. Each project's
+  *What the agent may see* setting (Classes → Agents) limits that to object crops only, or to nothing.
 
 ## SAM-assisted annotation
 
@@ -57,6 +60,9 @@ architectures.
 | Versions | Frozen dataset snapshots: split ratios, preprocessing (resize / stretch / letterbox / grayscale), augmentation multiplier, choice of export format, zip download, and a **health report** (labels per class and split, imbalance, object sizes, duplicates and train/val leakage) |
 | Export | **YOLO** — detect txt, YOLO-seg polygon txt, or classification folders, with `data.yaml`, directly consumable by `yolo train` / the ultralytics Python API. **COCO** — `_annotations.coco.json` per split (Roboflow-style layout) / HuggingFace `transformers` / detectron2 / pycocotools. Detect and segment projects can pick either; classify is YOLO-folder only |
 | Training | Launch ultralytics training jobs from the UI (subprocess, live log, stop button) for YOLO or RT-DETR — locally or **on another GPU machine over SSH** (key auth, same live log and stop). Best weights feed back into auto-labeling. A separate Google Colab tab gives a copyable notebook template for training elsewhere |
+| Project pages | **Overview** (what's next, images by state, classes, recent activity), **Images** browser, a **Review** queue, tabs for Auto-label (the red *Agent* tab marks that pictures may leave the machine), Dataset (Generate + Versions) and Train (+ Test model) |
+| Review | One image filling the window with zoom and pan, switchable overlays (boxes, name tags, a class at a time, or the bare image), remove a wrong box in place, accept / reject with `A` / `R`; grids show 50 images per page |
+| Agents | An optional [MCP](https://modelcontextprotocol.io) server lets an AI agent (Claude Code, …) run annotation work: it plans and checks, YAAP executes and records every change, **a person approves**. Includes SAM 3 prompt scoring, a trained-model fill for the classes SAM 3 can't find, learned class rules, an automatic rule check, history and rollback of every job |
 | GPU | PyTorch with CUDA — device is auto-detected and shown in the top bar; SAM, auto-label and training all use it |
 
 ## Quick start — Docker (recommended)
@@ -141,122 +147,45 @@ python run.py          # → http://127.0.0.1:8811
 > weights separate from everything else under `data/`). If it fails to load,
 > check your `ultralytics` version first.
 
-## Workflow
+## Quick tour
 
-1. **New project** — pick the task type. This decides the tools you see and the
-   export format, so the dataset always matches the target architecture
-   (`yolo11n.pt` ↔ detect, `yolo11n-seg.pt` ↔ segment, `yolo11n-cls.pt` ↔ classify).
-2. **Classes** — define them before labeling; their order becomes the YOLO class
-   index, so keep it stable across versions.
-3. **Upload** — drag & drop; originals are stored untouched, thumbnails are generated.
-4. **Annotate** — `S` SAM assist, `B` box, `P` polygon, `V` select, `H`/Space pan,
-   `F` fit, `1-9` / `0` class, `←/→` image, `↵` accept SAM mask, `Del` remove,
-   `Esc` discard. Saves automatically.
-5. **Auto-label** — after labeling ~10 images, **⚡ Bootstrap** trains a quick model and
-   pre-labels the rest; or run a pretrained / uploaded / YAAP-trained model, or let
-   SAM 3 find objects by name. Then review (model output is marked with confidence).
-   Labels you make while a job runs are never overwritten.
-6. **Generate** — choose splits, preprocessing and augmentations (preview them
-   first), set the per-image multiplier, generate a version.
-7. **Versions** — download the zip, or note the folder path under
-   `data/projects/<id>/versions/v<N>/`.
-8. **Train** — pick version + architecture + epochs; watch the live log. The
-   resulting `best.pt` shows up in your model list (★) for the next
-   auto-label round — a human-in-the-loop flywheel.
+New project → classes → upload → label a few images (or let SAM 3 help) → **auto-label** (Bootstrap, a model, or
+SAM 3 by name) → **review** → generate a version → train. Step by step, with shortcuts: [USAGE.md](USAGE.md).
 
-Training outside YAAP works too, since every version is standard ultralytics:
+## Documentation
 
-```bash
-yolo detect train data=data/projects/1/versions/v3/data.yaml model=yolo26s.pt epochs=200 imgsz=640 device=0
-```
-OR:
-
-```python
-from ultralytics import YOLO
-model = YOLO("yolo26s.pt")
-model.train(data="data/projects/1/versions/v3/data.yaml", epochs=200, imgsz=640, device=0)
-```
+| Read | When you want to |
+|---|---|
+| **README.md** (this file) | know what YAAP is and get it running |
+| [**USAGE.md**](USAGE.md) | do things: the annotation workflow, reviewing, auto-labeling, working with an AI agent, troubleshooting, and a guide to each feature |
+| [**FUNCTIONS.md**](FUNCTIONS.md) | look things up: architecture, every backend router and service, the database, the frontend, image statuses, the 33 agent (MCP) tools, REST endpoints, limits and gotchas |
+| [`TESTS.md`](TESTS.md) | see what every automated test checks and run them |
+| [`AGENTIC_CHANGES.md`](AGENTIC_CHANGES.md) | see what the agent work added, file by file |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | contribute |
 
 ## Repository layout
 
 ```
 YAAP/
 ├─ run.py                     # python run.py → uvicorn on 127.0.0.1:8811
-├─ requirements.txt
-├─ Dockerfile                 # targets: cpu | gpu
-├─ docker-compose.yml
-├─ backend/
-│  ├─ app.py                  # FastAPI app + static hosting
-│  ├─ config.py  db.py  schemas.py
-│  ├─ routers/                # projects, images, annotations, sam, models, datasets, training, bootstrap
-│  └─ services/
-│     ├─ storage.py           # uploads, thumbnails, project folders
-│     ├─ sam.py               # SAM 3 point/box/exemplar/text prompting, GPU sharing, mask → polygon
-│     ├─ inference.py         # ultralytics (YOLO/RT-DETR) + RF-DETR batch auto-label 
-│     ├─ augmenter.py         # albumentations; polygons via keypoints
-│     ├─ exporter.py          # version generation, YOLO or COCO det/seg/cls export, zip
-│     ├─ importer.py          # zip → project import, project → project merge
-│     ├─ health.py            # version health statistics
-│     ├─ trainer.py           # subprocess job control
-│     ├─ train_worker.py      # the actual `ultralytics` training process
-│     ├─ ssh_runner.py        # SSH training (remote_train.py runs on the other machine)
-│     ├─ bootstrap.py         # train on a few labels, pre-label the rest
-│     ├─ jobs.py              # safe writes next to a working user, idle-shutdown handshake
-│     └─ cleanup.py           # deleting a project and everything it owns
-├─ frontend/                  # zero-build vanilla JS
-│  ├─ index.html  css/yaap.css
-│  └─ js/api.js  js/editor.js  js/app.js
-├─ tests/                     # backend: pytest
-│  └─ frontend/               # UI: *.test.html run in headless Chrome
+├─ requirements.txt  Dockerfile  docker-compose.yml
+├─ backend/                   # FastAPI + SQLAlchemy + SQLite
+│  ├─ app.py  config.py  db.py  schemas.py
+│  ├─ routers/                # thin HTTP layer, one file per resource
+│  ├─ services/               # the logic: SAM, inference, bootstrap, jobs, annotations, quality, checks …
+│  └─ mcp/                    # the agent interface (tools, server, prompts)
+├─ frontend/                  # zero-build vanilla JS: index.html, css/yaap.css, js/{api,editor,app}.js
+├─ integrations/              # Claude Code plugin + AGENTS.md for other agents
+├─ tests/                     # backend pytest; tests/frontend/*.test.html in headless Chrome
+├─ docs/                      # launcher scripts and the project web page
 └─ data/                      # created at runtime — ALL of your data lives here
    ├─ yaap.db                 # SQLite
    ├─ projects/<id>/{images,thumbs,versions}
-   ├─ models/                 # uploaded + cached weights (incl. SAM)
-   └─ runs/                   # ultralytics training runs + logs
+   ├─ models/                 # uploaded + cached weights
+   └─ runs/                   # training runs + logs
 ```
 
-## Testing
-
-What every test checks, how they work and how to run one file or one test:
-[`TESTS.md`](TESTS.md). How to use and manually test the newer features:
-[`FEATURES_USAGE.md`](FEATURES_USAGE.md).
-
-**Backend** — pytest, against a throwaway data dir (your real `data/` is never touched).
-Model calls are mocked, so no model weights are needed:
-
-```bash
-docker compose exec -u yaap yaap pytest -q
-```
-
-**Frontend** — each `tests/frontend/*.test.html` loads the real `frontend/index.html`
-and scripts with a mocked API, drives the UI, and reports its checks. Runs on the
-host (needs Chrome or Chromium; set `CHROME=/path/to/chrome` if it isn't on `PATH`):
-
-```bash
-python3 tests/frontend/run.py            # all
-python3 tests/frontend/run.py annotate   # files whose name contains "annotate"
-```
-
-To add a test, copy an existing `.test.html`: `t.boot({ routes })` mocks the API,
-`t.go("#/p/1/<view>")` navigates, `t.check(name, condition)` records a result.
-
-## Notes & limits
-
-- Annotations are stored in pixel coordinates in SQLite and normalized only at
-  export time, so re-exporting at different resolutions is lossless.
-- SAM masks are simplified to polygons with a configurable tolerance
-  (`simplify` in the API request); only the largest connected region per mask
-  is kept, which is the right behavior for instance labels.
-- Augmentation transforms polygons through keypoints, so only
-  polygon-safe geometric ops are exposed (no elastic/perspective warps).
-- In a detection project, polygons are converted to enclosing boxes at export;
-  in a segmentation project, boxes become 4-point polygons — so mixed labeling
-  still exports cleanly.
-- `docker-compose.yml` publishes the port on `127.0.0.1` only; change the
-  mapping if you deliberately want LAN access, and put a reverse proxy with
-  auth in front if you do.
-- Google Fonts are referenced by the UI; without internet the app simply falls
-  back to system fonts — everything else is served locally.
+The full tree, with what every file does, is in [FUNCTIONS.md](FUNCTIONS.md#2-directory-layout).
 
 ## License
 

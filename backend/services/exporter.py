@@ -345,3 +345,22 @@ def export_raw(project: Project, approved_only: bool = False) -> Path:
 def remove_export(zip_path: Path):
     """Delete a raw export's temporary folder (after the response has been sent)."""
     shutil.rmtree(Path(zip_path).parent, ignore_errors=True)
+
+
+def build_version(pid: int, vid: int):
+    """Generate a version's files — runs in the background, in its own DB session."""
+    from ..db import DatasetVersion, Project, SessionLocal
+    db = SessionLocal()
+    try:
+        v = db.get(DatasetVersion, vid)
+        stats = generate(db, db.get(Project, pid), v)
+        v.stats = json.dumps(stats)
+        v.status = "ready"
+    except Exception as e:
+        v = db.get(DatasetVersion, vid)
+        if v:
+            v.status = "failed"
+            v.stats = json.dumps({"error": str(e)})
+    finally:
+        db.commit()
+        db.close()

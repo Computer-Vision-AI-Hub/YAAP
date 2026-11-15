@@ -29,10 +29,11 @@ ARG GID=1000
 RUN groupadd -g ${GID} yaap && useradd -m -u ${UID} -g ${GID} -s /bin/sh yaap
 
 WORKDIR /app
+# CPU-only torch wheels keep the image several GB smaller. Its own layer, before anything that
+# changes: editing requirements.txt (or any code) must never reinstall torch.
+RUN pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
 COPY requirements.txt .
-# CPU-only torch wheels keep the image several GB smaller
-RUN pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu && \
-    pip install -r requirements.txt
+RUN pip install -r requirements.txt
 
 COPY backend ./backend
 COPY frontend ./frontend
@@ -72,13 +73,14 @@ ARG GID=1000
 RUN groupadd -g ${GID} yaap && useradd -m -u ${UID} -g ${GID} -s /bin/sh yaap
 
 WORKDIR /app
-COPY requirements.txt .
-# CUDA 12.4 torch wheels
+# CUDA 12.4 torch wheels — their own layer, before anything that changes: editing requirements.txt
+# (or any code) must never reinstall torch.
 # Ubuntu 22.04's apt pip (22.x) can't read pyproject.toml-only projects: it would install
 # ultralytics' CLIP fork as "UNKNOWN 0.0.0" with no `clip` module — upgrade pip first
 RUN python -m pip install -U pip setuptools wheel && \
-    pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124 && \
-    pip install -r requirements.txt
+    pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
+COPY requirements.txt .
+RUN pip install -r requirements.txt
 
 COPY backend ./backend
 COPY frontend ./frontend

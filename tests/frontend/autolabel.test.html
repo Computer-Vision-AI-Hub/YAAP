@@ -7,7 +7,7 @@
 test(async t => {
   const PROJECT = { id: 1, name: "P", task_type: "detect", image_count: 2, annotated_count: 0, predicted_count: 0,
     classes: [] };
-  const IMAGES = [1, 2].map(id => ({ id, filename: `i${id}.png`, width: 100, height: 100, status: "unannotated",
+  const IMAGES = [1, 2].map(id => ({ id, filename: `i${id}.png`, width: 100, height: 100, status: "new",
     annotation_count: 0, proposal_count: id === 1 ? 3 : 0, split: "" }));
   const posts = [], autolabels = [];
   await t.boot({ routes: [
@@ -15,7 +15,7 @@ test(async t => {
     ["GET", /\/api\/projects\/1$/, () => PROJECT],
     ["GET", /\/api\/models/, () => ({ weights: [], pretrained: ["yolo11n.pt"], rtdetr: [], rfdetr_available: false, rfdetr: [] })],
     ["GET", /\/bootstrap$/, () => ({ task: "detect", models: ["yolo11n.pt"], default_model: "yolo11n.pt", labeled: 0,
-      background: 0, unannotated: 2, unreviewed: 0, min_labeled: 5, recommended: 10, auto_epochs: 150, next_round: 1,
+      background: 0, new: 2, unreviewed: 0, min_labeled: 5, recommended: 10, auto_epochs: 150, next_round: 1,
       new_since_last: null, last: null })],
     ["GET", /\/active-learning$/, () => ({ scored: 0, model_name: "", scored_at: null })],
     ["GET", /\/images$/, () => IMAGES.map(x => ({ ...x }))],
@@ -51,7 +51,7 @@ test(async t => {
   t.check("Classes page: no 'Label them' while there are no classes", document.querySelector("#clsProposals").hidden);
 
   PROJECT.classes = [{ id: 1, name: "cat", color: "#f00", order_idx: 0 }];
-  await t.go("#/p/1/review", 50); await t.go("#/p/1/classes", 300);
+  await t.go("#/p/1/images", 50); await t.go("#/p/1/classes", 300);
   t.check("with a class, Classes offers 'Label them →'", !document.querySelector("#clsProposals").hidden &&
     document.querySelector("#clsProposals").textContent.includes("1 image"));
   document.querySelector("#clsLabelFound").click(); await t.sleep(300);
@@ -63,7 +63,7 @@ test(async t => {
     !document.querySelector("#faGo").disabled);
 
   // ── Run a model on the rejected images only, replacing the boxes that were rejected
-  IMAGES[1].status = "needs_reannotation"; IMAGES[1].annotation_count = 2;
+  IMAGES[1].status = "fix"; IMAGES[1].annotation_count = 2;
   const scope = document.querySelector("#alScope");
   scope.value = "rejected"; scope.dispatchEvent(new Event("change"));
   t.check("choosing Rejected images ticks Replace existing", document.querySelector("#alReplace").checked);

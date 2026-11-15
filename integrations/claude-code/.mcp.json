@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "yaap": {
+      "type": "http",
+      "url": "${YAAP_URL:-http://127.0.0.1:8811}/mcp",
+      "headers": { "Authorization": "Bearer ${YAAP_MCP_TOKEN:-none}" }
+    }
+  }
+}

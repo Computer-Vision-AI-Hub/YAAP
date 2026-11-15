@@ -78,4 +78,30 @@ def test_first_migration_resets_images_left_without_predictions(tmp_path):
     dbmod.init_db(eng)
     with eng.connect() as c:
         rows = dict(c.execute(text("SELECT id, status FROM images")).all())
-    assert rows == {1: "unannotated", 2: "auto-annotated"}
+    assert rows == {1: "new", 2: "auto"}                  # reset by migration 1, then renamed by migration 3
+
+
+def test_the_six_status_migration_renames_every_old_status_and_the_jobs_memory_of_them(tmp_path):
+    eng = _engine(tmp_path)
+    dbmod.init_db(eng)
+    old = ["unannotated", "annotated", "auto-annotated", "review", "needs_reannotation", "empty", "approved"]
+    with eng.begin() as c:
+        c.execute(text("INSERT INTO projects (id, name) VALUES (1, 'p')"))
+        c.execute(text("INSERT INTO label_classes (id, project_id, name) VALUES (1, 1, 'cat')"))
+        for i, st in enumerate(old, 1):
+            c.execute(text("INSERT INTO images (id, project_id, filename, status) VALUES (:i, 1, :f, :s)"),
+                      {"i": i, "f": f"{i}.png", "s": st})
+            if st not in ("unannotated", "empty"):         # keep migration 1 (empty predictions) out of the way
+                c.execute(text("INSERT INTO annotations (image_id, class_id, kind, data) VALUES (:i, 1, 'bbox', '{}')"),
+                          {"i": i})
+        c.execute(text("INSERT INTO jobs (id, project_id, type, status, image_states) VALUES "
+                       "(1, 1, 'autolabel', 'done', :s)"), {"s": '{"1": "unannotated", "3": "auto-annotated", "5": "needs_reannotation"}'})
+        c.execute(text("PRAGMA user_version = 2"))          # a database from before this migration
+    dbmod.init_db(eng)
+    with eng.connect() as c:
+        rows = dict(c.execute(text("SELECT id, status FROM images")).all())
+        states = c.execute(text("SELECT image_states FROM jobs WHERE id = 1")).scalar()
+    assert rows == {1: "new", 2: "labeled", 3: "auto", 4: "ready", 5: "fix", 6: "approved", 7: "approved"}
+    import json
+    assert json.loads(states) == {"1": "new", "3": "auto", "5": "fix"}
+    assert _version(eng) == len(dbmod.MIGRATIONS)
