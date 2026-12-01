@@ -1,0 +1,11 @@
+# Lint only — formatting is not enforced (`ruff format` is deliberately not used).
+line-length = 120
+target-version = "py311"
+extend-exclude = ["data", "archive"]
+
+[lint]
+# E9: syntax errors · F: pyflakes (unused or undefined names, …) · I: import order
+select = ["E9", "F", "I"]
+
+[lint.isort]
+known-first-party = ["backend"]

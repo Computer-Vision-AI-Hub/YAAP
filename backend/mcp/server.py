@@ -1,5 +1,6 @@
 """The MCP server: registers backend/mcp/tools.py with the official SDK (mcp ≥ 2) and
-serves it over streamable HTTP inside the running app, at /mcp, when YAAP_MCP=1.
+serves it over streamable HTTP inside the running app, at /mcp. Always loaded; it answers only while agents are
+switched on (Auto-label → Agent, or YAAP_MCP=1 — services/agents.py).
 
 One process owns the GPU, the model cache and the database — so the agent and the
 browser see the same state live, and no tool runs inference inline: it starts a job.
@@ -24,7 +25,9 @@ PATH = "/mcp"
 
 
 def enabled() -> bool:
-    return os.environ.get("YAAP_MCP", "") == "1"
+    """Is the endpoint switched on right now (checked on every request)."""
+    from ..services import agents
+    return agents.is_on()
 
 
 def _client_name(ctx) -> str:
@@ -34,13 +37,13 @@ def _client_name(ctx) -> str:
         name = ctx.session.client_params.client_info.name
         if name:
             return name[:64]
-    except Exception:
+    except (AttributeError, TypeError):      # a client that declared no name
         pass
     try:
         agent = (ctx.headers or {}).get("user-agent", "").split("/")[0].split(" ")[0].strip()
         if agent and agent.lower() not in ("python-httpx", "curl", "node", "mozilla"):
             return agent[:64]
-    except Exception:
+    except (AttributeError, TypeError):
         pass
     return tools.AGENT
 
@@ -55,8 +58,11 @@ def _register(server: MCPServer, name: str, fn):
     takes_agent = "agent" in inspect.signature(inspect.unwrap(fn)).parameters
 
     async def call(ctx: Context, **kwargs):
+        from ..services import jobs
+        who = _client_name(ctx)
+        jobs.agent_seen(who)
         if takes_agent:
-            kwargs["agent"] = _client_name(ctx)
+            kwargs["agent"] = who
         out = await anyio.to_thread.run_sync(lambda: fn(**kwargs))
         picture = out.pop("_image", None) if isinstance(out, dict) else None
         text = json.dumps(out, ensure_ascii=False, default=str)
@@ -73,11 +79,57 @@ def _register(server: MCPServer, name: str, fn):
                                                 open_world_hint=False))
 
 
+def _unknown_arguments(server: MCPServer, name: str, arguments: dict) -> list[str]:
+    """Argument names the tool does not have — silently dropped otherwise (an agent's sample=50 on a tool without
+    `sample` ran on every image)."""
+    tool = server._tool_manager.get_tool(name)
+    props = (tool.parameters or {}).get("properties", {}) if tool else {}
+    return [k for k in (arguments or {}) if tool and k not in props]
+
+
+def _argument_error(server: MCPServer, name: str, arguments: dict, exc) -> str:
+    """The answer to a call whose arguments don't fit the tool: which are missing or unknown (with the closest real
+    name), and the tool's parameters — in the envelope every other YAAP error has."""
+    import difflib
+    tool = server._tool_manager.get_tool(name)
+    props = (tool.parameters or {}).get("properties", {}) if tool else {}
+    required = set((tool.parameters or {}).get("required", [])) if tool else set()
+    problems = []
+    for err in (exc.errors() if exc is not None else []):
+        loc = ".".join(str(p) for p in err["loc"])
+        problems.append(f"{loc} is required" if err["type"] == "missing" else f"{loc}: {err['msg']}")
+    if exc is None:                      # refused before validation: still say what is missing
+        problems += [f"{k} is required" for k in props if k in required and k not in arguments]
+    for k in arguments:
+        if k not in props:
+            near = difflib.get_close_matches(k, list(props), n=1)
+            problems.append(f"{k} is not a parameter" + (f" — did you mean {near[0]}?" if near else ""))
+    listing = ", ".join(f"{k}{'*' if k in required else ''}" for k in props)
+    return json.dumps({"ok": False, "error": {"code": "INVALID_INPUT", "message": f"{name}: " + "; ".join(problems),
+                                                "hint": "Parameters (* = required): " + listing}})
+
+
 def build() -> MCPServer:
     server = MCPServer("yaap", title="YAAP", version="1.0.0", instructions=prompts.INSTRUCTIONS,
                        description="Run annotation workflows on a local YAAP instance.")
     for name, fn in tools.TOOLS.items():
         _register(server, name, fn)
+
+    from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
+    from mcp_types import CallToolResult, TextContent
+    from pydantic import ValidationError
+    inner = server.call_tool
+
+    async def call_tool(name, arguments, context=None):
+        if _unknown_arguments(server, name, arguments):
+            return CallToolResult(content=[TextContent(type="text", text=_argument_error(server, name, arguments, None))])
+        try:
+            return await inner(name, arguments, context)
+        except ToolError as exc:
+            if isinstance(exc, UnexpectedToolError) or not isinstance(exc.__cause__, ValidationError):
+                raise
+            return CallToolResult(content=[TextContent(type="text", text=_argument_error(server, name, arguments, exc.__cause__))])
+    server.call_tool = call_tool
 
     def _text(name: str, *args) -> str:
         out = tools.TOOLS[name](*args)
@@ -139,6 +191,10 @@ class McpGate:
         path = scope.get("path", "")
         if scope["type"] != "http" or McpGate.inner is None or not (path == PATH or path.startswith(PATH + "/")):
             return await self.app(scope, receive, send)
+        if not enabled():
+            await send({"type": "http.response.start", "status": 403, "headers": [(b"content-type", b"application/json")]})
+            return await send({"type": "http.response.body", "body": json.dumps(
+                {"error": "Agents are switched off in YAAP. Turn them on in the app: Auto-label → Agent."}).encode()})
         token = os.environ.get("YAAP_MCP_TOKEN", "")
         if token:
             got = dict(scope.get("headers") or []).get(b"authorization", b"").decode("latin-1")
@@ -156,9 +212,6 @@ class McpGate:
 async def lifespan():
     """Run the MCP session manager for as long as the app runs. A manager can't be
     restarted, so each start builds a fresh server."""
-    if not enabled():
-        yield
-        return
     server = build()
     McpGate.inner = server.streamable_http_app(streamable_http_path=PATH, json_response=True, stateless_http=True,
                                                transport_security=_security())

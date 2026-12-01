@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 
 from ..db import Job, get_db
 from ..services import jobs
-from .projects import project_or_404
+from ..web import project_or_404
 
 router = APIRouter(prefix="/api/projects/{pid}/jobs", tags=["jobs"])
 
@@ -21,7 +21,7 @@ def _job(db: Session, pid: int, jid: int) -> Job:
 def list_jobs(pid: int, status: str = "", type: str = "", limit: int = 50, offset: int = 0,
               db: Session = Depends(get_db)):
     project_or_404(db, pid)
-    q = db.query(Job).filter(Job.project_id == pid)
+    q = db.query(Job).filter(Job.project_id == pid, Job.parent_id.is_(None))   # not a Bootstrap round's steps
     if type:
         q = q.filter(Job.type == type)
     rows = q.order_by(Job.id.desc()).all()

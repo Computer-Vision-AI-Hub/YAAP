@@ -47,7 +47,7 @@ class AnnotationIn(BaseModel):
     uid: Optional[str] = Field(None, max_length=64)   # the annotation this is, if it was loaded from the server
     # only "model" is honoured, for a shape a model tool (SAM) drew for the user — see services.annotations
     source: str = "manual"
-    confidence: float = 1.0
+    confidence: float = Field(1.0, ge=0, le=1)
     origin: str = Field("", max_length=32)
 
     @model_validator(mode="after")
@@ -90,7 +90,7 @@ class RestoreRequest(BaseModel):
 
 class ImagePatch(BaseModel):
     status: Optional[str] = None
-    split: Optional[str] = None
+    split: Optional[str] = Field(None, pattern="^(|train|val|test)$")     # "" = not pinned
     expect_annotations: Optional[list[int]] = None   # 409 unless these are still the image's annotations
     review_note: Optional[str] = Field(None, max_length=500)
     clear_flags: bool = False                         # the reviewer has dealt with what was flagged
@@ -99,8 +99,8 @@ class ImagePatch(BaseModel):
 class InferenceRequest(BaseModel):
     model_name: str                 # alias ("yolo11n.pt"), weight id ("weight:3") or "rfdetr-base"
     image_ids: list[int] = []       # empty = all images in project
-    conf: float = 0.4
-    iou: float = 0.5
+    conf: float = Field(0.4, ge=0, le=1)
+    iou: float = Field(0.5, ge=0, le=1)
     device: str = "auto"            # auto | cpu | cuda:0 ...
     replace_existing: bool = False
     create_missing_classes: bool = False   # off: predictions of classes the project doesn't have are dropped
@@ -149,6 +149,24 @@ class VersionCreate(BaseModel):
     include_unannotated: bool = False
     approved_only: bool = True
 
+    @model_validator(mode="after")
+    def _sane(self):
+        """Ratios, not percentages: train / val / test, none negative, at least one above 0. A resize of 0 keeps the
+        original size; the multiplier is how many copies of each training image are made (1 = none extra)."""
+        if set(self.splits) - {"train", "val", "test"}:
+            raise ValueError("splits may only name train, val and test")
+        if any(not math.isfinite(v) or v < 0 for v in self.splits.values()) or not sum(self.splits.values()) > 0:
+            raise ValueError("split ratios must be numbers >= 0 and not all 0")
+        size, mode = self.preprocess.get("resize", 640), self.preprocess.get("mode", "stretch")
+        if isinstance(size, bool) or not isinstance(size, (int, float)) or not 0 <= size <= 4096:
+            raise ValueError("resize must be 0 (keep the size) or up to 4096")
+        if mode not in ("stretch", "letterbox"):
+            raise ValueError("resize mode must be stretch or letterbox")
+        mult = self.augment.get("multiplier", 1)
+        if isinstance(mult, bool) or not isinstance(mult, (int, float)) or not 1 <= mult <= 10:
+            raise ValueError("augmentation multiplier must be 1 to 10")
+        return self
+
 
 class MergeRequest(BaseModel):
     source_project_id: int
@@ -158,13 +176,19 @@ class MergeRequest(BaseModel):
 class TrainRequest(BaseModel):
     version_id: int
     model_arch: str = "yolov8n.pt"
-    epochs: int = 100
-    imgsz: int = 640
-    batch: int = 16
+    epochs: int = Field(100, ge=1, le=2000)
+    imgsz: int = Field(640, ge=32, le=4096)
+    batch: int = Field(16, ge=-1, le=512)           # -1 = let ultralytics choose
     device: str = "auto"
-    patience: int = 10
+    patience: int = Field(10, ge=0, le=1000)
     extra: dict[str, Any] = {}
     mode: str = Field("local", pattern="^(local|ssh)$")
+
+    @model_validator(mode="after")
+    def _batch(self):
+        if self.batch == 0:
+            raise ValueError("batch must be -1 (automatic) or 1 and more")
+        return self
 
 
 class SshSettings(BaseModel):
@@ -195,11 +219,23 @@ class BootstrapRequest(BaseModel):
     min_f1: float = Field(0.5, ge=0, le=1)     # a class is only added if it scores this on held-out labeled images
     holdout: bool = True                       # keep ~20 % of the labeled images out of training to score on
     auto_check: bool = True                    # rule-check and route the filled images (services/checks.py)
+    # fill_missing: per class, score SAM 3's saved prompts AND the new model on the same held-out images and keep the
+    # better source — the model takes a class over (SAM's unreviewed boxes of it are replaced) only where it scores higher.
+    # Benchmark 2026-11-24: equal or better than plain fill on all 6 datasets (RaspberryPI F1 .74 → .98) — the default.
+    pick_route: bool = True
 
 
 class FindTarget(BaseModel):
     class_id: int
     text: str = Field(min_length=1, max_length=80)
+
+
+class BoxesToOutlinesRequest(BaseModel):
+    """Segmentation projects: replace boxes by the outline SAM draws for each (a SAM box prompt per box)."""
+    model_name: str = "sam3.pt"
+    image_ids: list[int] = []          # empty = every image that holds a box
+    simplify: float = Field(0.008, ge=0.0005, le=0.05)
+    device: str = "auto"
 
 
 class FindAllRequest(BaseModel):
@@ -227,3 +263,10 @@ class FindAllRequest(BaseModel):
         if self.class_id is not None and self.text.strip():
             return [FindTarget(class_id=self.class_id, text=self.text.strip())]
         return []
+
+
+class SamPrompt(BaseModel):
+    type: str = Field(pattern="^(point|box|exemplar)$")
+    points: list[list[float]] = []
+    labels: list[int] = []
+    box: list[float] = []

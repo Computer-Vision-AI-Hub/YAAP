@@ -32,6 +32,7 @@ class SamError(RuntimeError):
 # SAM calls are serialized so a request can't park a model another request is using.
 _gpu_lock = threading.RLock()
 _loaded: dict[str, object] = {}     # kind -> ultralytics object that has been created
+_on: dict[str, str] = {}            # kind -> the device it sits on now ("cpu" when parked)
 FIND_ALL_MAX_SIDE = 1280            # "find all" decodes a downscaled copy (less RAM / transfer)
 # What SAM 3 itself sees: its native 1008 px square (ultralytics would otherwise use its generic
 # default of 640 → 644, which loses small objects); on CUDA out-of-memory retry once at 644.
@@ -64,6 +65,7 @@ def _park(kind: str):
         if kind == "prompt":
             _forget_image(_loaded[kind])     # its cached image encoding lives on the GPU too
         _move(_loaded[kind], "cpu")
+        _on[kind] = "cpu"
         _free_gpu()
 
 
@@ -80,7 +82,13 @@ def _use(kind: str, model_name: str, device):
     obj = _load_sam(model_name) if kind == "prompt" else _load_semantic(model_name, device)
     _loaded[kind] = obj
     _move(obj, device)
+    _on[kind] = str(device)
     return obj
+
+
+def is_warm(model_name: str = "sam3.pt", device: str = "auto") -> bool:
+    """Both copies loaded and the point/box segmenter on the device — what warmup() would leave."""
+    return "concept" in _loaded and "prompt" in _loaded and _on.get("prompt") == str(_device(device))
 
 
 def warmup(model_name: str = "sam3.pt", device: str = "auto") -> dict:
@@ -89,6 +97,10 @@ def warmup(model_name: str = "sam3.pt", device: str = "auto") -> dict:
     if model_name not in SAM_MODELS:
         raise SamError(f"Unknown SAM model '{model_name}'.")
     dev = _device(device)
+    if is_warm(model_name, device):
+        # already loaded: the editor asks on every open — a full warm-up moved ~3 GB to RAM and back (5 s) and threw away
+        # the cached image, so the next click waited 2.6 s instead of 0.2 s
+        return {"ok": True, "already": True}
     blank = np.full((256, 256, 3), 127, dtype=np.uint8)
     with _gpu_lock:
         try:

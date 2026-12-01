@@ -11,11 +11,12 @@ import subprocess
 
 import pytest
 import yaml
+from conftest import create_project
 
-from backend.config import RUNS_DIR
+from backend.config import RUNS_DIR  # noqa: F401
 from backend.db import Annotation, BootstrapRun, ImageAsset, ModelWeight, SessionLocal, TrainJob
 from backend.services import bootstrap, trainer
-from conftest import make_png_bytes
+from backend.services.trainer import run_dir
 
 BOX = {"x": 10, "y": 10, "w": 20, "h": 30}
 
@@ -46,10 +47,8 @@ def launch(monkeypatch):
 
 
 def _project(client, labeled=5, unlabeled=3, task="detect", classes=("cat",)):
-    pid = client.post("/api/projects", json={"name": "P", "task_type": task}).json()["id"]
-    cids = [client.post(f"/api/projects/{pid}/classes", json={"name": c}).json()["id"] for c in classes]
-    files = [("files", (f"im{i}.png", make_png_bytes(100, 80), "image/png")) for i in range(labeled + unlabeled)]
-    ids = [im["id"] for im in client.post(f"/api/projects/{pid}/images", files=files).json()["created"]]
+    pid, cids, ids = create_project(client, task=task, classes=classes, n_images=labeled + unlabeled, size=(100, 80),
+                                    color_step=0, filename="im{i}.png")
     for n, iid in enumerate(ids[:labeled]):
         if task == "classify":
             ann = {"class_id": cids[n % len(cids)], "kind": "classification", "data": {}}
@@ -75,11 +74,15 @@ def _set(iid, status=None, model_boxes=0, cid=None):
         db.close()
 
 
-def test_auto_epochs_more_passes_for_fewer_images():
+def test_auto_epochs_aim_for_a_steady_number_of_steps():
     assert bootstrap.auto_epochs(5) == 300
     assert bootstrap.auto_epochs(15) == 300       # VisDrone: 100 epochs F1 .38, 300 epochs .51
-    assert bootstrap.auto_epochs(30) == 150
-    assert bootstrap.auto_epochs(500) == 50
+    assert bootstrap.auto_epochs(20) == 300
+    assert bootstrap.auto_epochs(40) == 200 and bootstrap.auto_epochs(80) == 200   # was 56 for 80: round 2 came out worse
+    assert bootstrap.auto_epochs(200) == 77 and bootstrap.auto_epochs(5000) == 50
+    # about the same number of optimizer steps whatever the number of images (until the 50 / 300 epoch limits)
+    steps = lambda n: bootstrap.auto_epochs(n) * -(-n // bootstrap.auto_batch(n, 640))      # noqa: E731
+    assert all(900 <= steps(n) <= 1100 for n in (40, 63, 64, 80, 100, 200))
 
 
 def test_auto_batch_shrinks_with_image_size():
@@ -135,7 +138,7 @@ def test_start_builds_the_training_set_and_launches_the_worker(client, launch):
     assert params["extra"] == {"val": False} and params["weight_name"].startswith("Bootstrap r1 · yolo11n")
     data = yaml.safe_load(open(params["data"]))
     assert data["names"] == {0: "cat"} and data["train"] == data["val"] == "images"
-    ds = RUNS_DIR / f"job_{job.id}" / "dataset"
+    ds = run_dir(job) / "dataset"
     assert len(list((ds / "images").iterdir())) == 6                  # 5 labeled + 1 background
     labels = {p.name: p.read_text() for p in (ds / "labels").iterdir()}
     assert labels[f"{ids[5]}_im5.txt"] == ""
@@ -149,7 +152,7 @@ def test_start_builds_the_training_set_and_launches_the_worker(client, launch):
 
     db = SessionLocal()                     # labeling phase: the TrainJob is done, the round is not
     db.get(TrainJob, job.id).status = "done"
-    db.get(BootstrapRun, run["id"]).status = "labeling"
+    db.get(BootstrapRun, run["id"]).phase = "labeling"
     db.commit()
     db.close()
     assert client.post("/api/system/leaving").json() == {"ok": False, "reason": "bootstrap running"}
@@ -219,7 +222,7 @@ def test_stop_kills_the_worker_and_marks_everything_stopped(client, launch):
     assert client.get(f"/api/projects/{pid}/train").json()[0]["status"] == "stopped"
     db = SessionLocal()
     bootstrap.fail(db, run["id"], "late worker error")                 # must not overwrite "stopped"
-    assert db.get(BootstrapRun, run["id"]).status == "stopped"
+    assert db.get(BootstrapRun, run["id"]).status == "cancelled"      # (shown as "stopped")
     db.close()
 
 
@@ -236,7 +239,7 @@ def test_a_worker_that_died_silently_fails_its_run(client, launch):
 def test_segment_set_keeps_polygons(client, launch):
     pid, _, ids = _project(client, task="segment")
     run = client.post(f"/api/projects/{pid}/bootstrap", json={}).json()
-    ds = RUNS_DIR / f"job_{run['train_job_id']}" / "dataset"
+    ds = run_dir(db_get_train(run["train_job_id"])) / "dataset"
     line = (ds / "labels" / f"{ids[0]}_im0.txt").read_text().split()
     assert line[0] == "0" and len(line) == 1 + 2 * 3
 
@@ -245,7 +248,7 @@ def test_classify_set_is_one_folder_per_class_with_val(client, launch):
     pid, _, _ = _project(client, task="classify", classes=("cat", "a/b"))
     run = client.post(f"/api/projects/{pid}/bootstrap", json={}).json()
     assert run["model_arch"] == "yolo11n-cls.pt"
-    ds = RUNS_DIR / f"job_{run['train_job_id']}" / "dataset"
+    ds = run_dir(db_get_train(run["train_job_id"])) / "dataset"
     for split in ("train", "val"):
         assert sorted(p.name for p in (ds / split).iterdir()) == ["a_b", "cat"]
         assert sum(len(list(d.iterdir())) for d in (ds / split).iterdir()) == 5
@@ -280,7 +283,7 @@ def test_training_set_is_a_copy_and_is_removed_after_training(client, launch, mo
     from backend.services import storage
     pid, _, ids = _project(client)
     run = client.post(f"/api/projects/{pid}/bootstrap", json={}).json()
-    ds = RUNS_DIR / f"job_{run['train_job_id']}" / "dataset"
+    ds = run_dir(db_get_train(run["train_job_id"])) / "dataset"
     src = storage.image_path(pid, "im0.png")
     assert os.stat(ds / "images" / f"{ids[0]}_im0.png").st_ino != os.stat(src).st_ino
     monkeypatch.setattr(bootstrap.inference, "predict", lambda *a: [])
@@ -346,7 +349,7 @@ def test_stopping_or_deleting_the_train_job_stops_the_round(client, launch):
     run2 = client.post(f"/api/projects/{pid}/bootstrap", json={}).json()
     db = SessionLocal()                     # labeling phase: the TrainJob row already says done
     db.get(TrainJob, run2["train_job_id"]).status = "done"
-    db.get(BootstrapRun, run2["id"]).status = "labeling"
+    db.get(BootstrapRun, run2["id"]).phase = "labeling"
     db.commit()
     db.close()
     client.delete(f"/api/projects/{pid}/train/{run2['train_job_id']}")
@@ -361,7 +364,7 @@ def test_leaving_is_not_blocked_by_a_round_whose_worker_died(client, launch):
     launch.procs[0].wait()
     db = SessionLocal()
     db.get(TrainJob, run["train_job_id"]).status = "done"
-    db.get(BootstrapRun, run["id"]).status = "labeling"
+    db.get(BootstrapRun, run["id"]).phase = "labeling"
     db.commit()
     db.close()
     assert client.post("/api/system/leaving").json()["ok"] is True
@@ -479,3 +482,12 @@ def test_state_warns_about_classes_with_few_examples(client):
     pid, cids, ids = _project(client, labeled=5, unlabeled=1, classes=("cat", "dog"))
     s = client.get(f"/api/projects/{pid}/bootstrap").json()
     assert s["few_examples"] == [{"name": "dog", "count": 0}]       # all 5 hand labels are cats
+
+
+def db_get_train(jid):
+    """The training step's row (a fresh session — just to find its folder)."""
+    db = SessionLocal()
+    try:
+        return db.get(TrainJob, jid)
+    finally:
+        db.close()

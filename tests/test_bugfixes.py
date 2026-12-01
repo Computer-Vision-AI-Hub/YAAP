@@ -7,16 +7,14 @@ import zipfile
 from pathlib import Path
 
 import pytest
+from conftest import create_project, make_png_bytes, put_annotations
 from PIL import Image
-
-from conftest import make_png_bytes
 
 BOX = {"x": 10, "y": 10, "w": 20, "h": 20}
 
 
 def _project(client, task="detect", classes=("car", "bus")):
-    pid = client.post("/api/projects", json={"name": "P", "task_type": task}).json()["id"]
-    cids = [client.post(f"/api/projects/{pid}/classes", json={"name": c}).json()["id"] for c in classes]
+    pid, cids, _ = create_project(client, task=task, classes=classes, n_images=0)
     return pid, cids
 
 
@@ -25,13 +23,13 @@ def _upload(client, pid, name="a.png", raw=None, mime="image/png"):
     return r.json()
 
 
-def _put(client, pid, iid, anns, **extra):
-    return client.put(f"/api/projects/{pid}/images/{iid}/annotations", json={"annotations": anns, **extra})
+_put = put_annotations
 
 
 # ── sam-1: SAM 3 "find all" sees the image at its native 1008 px, not ultralytics' default 640 ──
 def test_find_all_predictor_runs_at_sam3_native_size(monkeypatch):
     import ultralytics.models.sam as usam
+
     from backend.services import sam
     seen = {}
 
@@ -63,6 +61,7 @@ def test_generic_find_all_defaults_to_the_class_names(client, monkeypatch):
 # ── bootstrap-6: one "database is locked" skips that image, the job goes on ──
 def test_find_all_survives_a_locked_database_on_one_image(client, monkeypatch):
     from sqlalchemy.exc import OperationalError
+
     from backend.routers import sam as sam_router
     pid, (car, _) = _project(client)
     _upload(client, pid, "a.png"); _upload(client, pid, "b.png")
@@ -453,6 +452,7 @@ def test_coco_versions_use_roboflow_split_folders(client):
 # ── load test (2026-11-10): the image list must not cost one query per image ──
 def test_listing_images_uses_a_fixed_number_of_queries(client):
     from sqlalchemy import event
+
     from backend.db import engine
     pid, (car, _) = _project(client)
     for i in range(30):
@@ -467,3 +467,48 @@ def test_listing_images_uses_a_fixed_number_of_queries(client):
         event.remove(engine, "before_cursor_execute", count)
     assert len(ims) == 30 and all(i["annotation_count"] == 1 and i["min_conf"] == 0.5 for i in ims)
     assert n[0] <= 8, f"{n[0]} queries for 30 images"      # was 3 per image (5 000 images: 6 s)
+
+
+def test_copies_of_one_photo_stay_in_one_split_and_leaks_are_reported(tmp_path):
+    from types import SimpleNamespace as NS
+
+    from backend.services import health
+    from backend.services.exporter import _split_images
+    from backend.services.sources import source_key
+    assert source_key("IMG_1_jpg.rf.abc_5_aug1.jpg") == source_key("IMG_1_jpg.rf.xyz.jpg") == "img_1_jpg"
+    assert source_key("plain.jpg") is None
+    ims = [NS(id=i * 10 + k, filename=f"P{i}_jpg.rf.h{k}" + (f"_aug{k}" if k else "") + ".jpg", split="")
+           for i in range(20) for k in range(3)]
+    out = _split_images(ims, {"train": 0.7, "val": 0.2, "test": 0.1})
+    where = {}
+    for s, members in out.items():
+        for im in members:
+            where.setdefault(source_key(im.filename), set()).add(s)
+    assert all(len(v) == 1 for v in where.values())                       # no photo is split across splits
+    assert sum(len(v) for v in out.values()) == 60
+    # a copy already pinned to val pulls its siblings into val
+    ims[0].split = "val"
+    out = _split_images(ims, {"train": 0.7, "val": 0.2, "test": 0.1})
+    assert {im.filename for im in out["val"]} >= {"P0_jpg.rf.h0.jpg", "P0_jpg.rf.h1_aug1.jpg", "P0_jpg.rf.h2_aug2.jpg"}
+    # health: the same photo in train and val is a warning
+    v = tmp_path
+    for split, name in (("train", "A_jpg.rf.1.jpg"), ("val", "A_jpg.rf.2_aug1.jpg"), ("test", "B_jpg.rf.3.jpg")):
+        (v / split / "images").mkdir(parents=True)
+        (v / split / "images" / name).write_bytes(name.encode())
+        (v / split / "labels").mkdir()
+        (v / split / "labels" / (Path(name).stem + ".txt")).write_text("0 0.5 0.5 0.2 0.2\n")
+    (v / "data.yaml").write_text("names:\n  0: a\n")
+    rep = health.compute(v, "detect")
+    assert rep["duplicates"]["source_photos_in_several_splits"] == 1
+    assert any("source photo" in w["msg"] for w in rep["warnings"])
+
+
+# ── benchmark 2026-11: an offline training run names the missing weights ──
+def test_a_training_run_that_cannot_download_its_model_says_so():
+    from types import SimpleNamespace
+
+    from backend.services.train_worker import _download_failure
+    job = SimpleNamespace(model_arch="yolo11n-seg.pt")
+    msg = _download_failure(job, ConnectionError("❌  Download failure for https://x/yolo11n-seg.pt. Environment may be offline."))
+    assert "'yolo11n-seg.pt' is not on this computer" in msg and "data/models" in msg
+    assert _download_failure(job, RuntimeError("CUDA out of memory")) == ""

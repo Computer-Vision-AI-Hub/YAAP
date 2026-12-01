@@ -154,8 +154,11 @@ def test_connection(s: dict) -> dict:
 
 
 # ── remote job ───────────────────────────────────────────────────────
-def remote_job_dir(s: dict, job_id: int, home: str) -> str:
-    return f"{expand(s['workdir'], home).rstrip('/')}/job_{int(job_id)}"
+def remote_job_dir(s: dict, run_key: str, home: str) -> str:
+    """The run's folder on the remote machine: <workdir>/<run_key> (run_<id>; older runs job_<id>)."""
+    if not re.fullmatch(r"(job|run)_\d+", run_key):
+        raise SshError(f"Not a run folder name: {run_key!r}")
+    return f"{expand(s['workdir'], home).rstrip('/')}/{run_key}"
 
 
 def kill_remote(s: dict, remote_pid: int):
@@ -164,7 +167,7 @@ def kill_remote(s: dict, remote_pid: int):
 
 
 def remove_remote(s: dict, job_dir: str):
-    if not re.search(r"/job_\d+$", job_dir):    # never rm -rf anything but a job folder
+    if not re.search(r"/(job|run)_\d+$", job_dir):    # never rm -rf anything but a job folder
         raise SshError("Refusing to remove a non-job directory.")
     run(s, f"rm -rf -- {shlex.quote(job_dir)}", timeout=60)
 
@@ -232,7 +235,8 @@ def run_job(job, params: dict, db) -> tuple[Path | None, str]:
 
     home = remote_home(s)
     py = expand(s["python"], home)
-    jd = remote_job_dir(s, job.id, home)
+    from .trainer import run_key
+    jd = remote_job_dir(s, run_key(job), home)
     params["remote_dir"] = jd
     job.params = json.dumps(params)
     db.commit()

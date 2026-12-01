@@ -40,3 +40,7 @@ PRETRAINED_MODELS = {
 RFDETR_VARIANTS = ["rfdetr-base", "rfdetr-large"]  # optional, detection only
 
 RTDETR_VARIANTS = ["rtdetr-l.pt", "rtdetr-x.pt"]  # ships inside ultralytics itself, detection only
+
+# class colours, in the order new classes get them
+PALETTE = ["#FFC53D", "#4CC38A", "#52A9FF", "#E5484D", "#BF7AF0",
+           "#F76808", "#1FD8A4", "#FF8DCC", "#96C7F2", "#F0C000"]

@@ -1,0 +1,64 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>api</title>
+<script src="harness.js"></script>
+<script>
+// api.js: one error shape, reads retried, writes never — and a 409 / 423 / 401 reaches the page untouched.
+test(async t => {
+  await t.boot({ routes: [["GET", /\/api\/projects$/, () => []]] });
+  API.retryDelays = [0, 0];                              // no waiting in tests
+
+  // a scripted fetch: each call takes the next entry — "net" (no answer) or { status, body }
+  const calls = [];
+  let script = [];
+  window.fetch = async (url, opts = {}) => {
+    calls.push({ url, method: (opts.method || "GET").toUpperCase(), headers: opts.headers });
+    const next = script.shift() || { status: 200, body: { ok: true } };
+    if (next === "net") throw new TypeError("Failed to fetch");
+    return { ok: next.status < 400, status: next.status, statusText: "Status " + next.status, json: async () => next.body };
+  };
+  const run = async (s, fn) => {
+    calls.length = 0; script = s;
+    try { return { value: await fn() }; } catch (e) { return { error: e }; }
+  };
+
+  // ── reads are retried
+  let r = await run(["net", "net", { status: 200, body: { a: 1 } }], () => API._j("/api/x"));
+  t.check("a GET with no answer is retried, and succeeds on the third try", r.value?.a === 1 && calls.length === 3, calls.length);
+  r = await run([{ status: 503, body: { detail: "busy" } }, { status: 502, body: {} }, { status: 200, body: { a: 2 } }], () => API._j("/api/x"));
+  t.check("…so is a 502 / 503 / 504", r.value?.a === 2 && calls.length === 3);
+  r = await run(["net", "net", "net", "net"], () => API._j("/api/x"));
+  t.check("a GET that never gets an answer gives up after two retries", calls.length === 3 && !!r.error, calls.length);
+  t.check("…with the offline error: status 0, offline, a readable message", r.error.status === 0 && r.error.offline === true &&
+    r.error.message.includes("isn't answering"), r.error.message);
+
+  // ── writes are not
+  for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {
+    r = await run(["net"], () => API._j("/api/x", { method, body: "{}" }));
+    t.check(`${method} is never retried (one call, offline error)`, calls.length === 1 && r.error?.offline === true, calls.length);
+  }
+  r = await run([{ status: 503, body: { detail: "busy" } }], () => API._j("/api/x", { method: "POST", body: "{}" }));
+  t.check("…not even after a 503: the page sees it, once", calls.length === 1 && r.error?.status === 503 && r.error.message === "busy" && r.error.offline === false);
+
+  // ── the page's own statuses pass through untouched, and are not retried
+  r = await run([{ status: 409, body: { detail: "changed elsewhere" } }], () => API._j("/api/x", { method: "PUT", body: "{}" }));
+  t.check("a 409 reaches the caller with its status and message", r.error?.status === 409 && r.error.message === "changed elsewhere" && calls.length === 1);
+  r = await run([{ status: 423, body: { detail: "assigned to Ana" } }], () => API._j("/api/x"));
+  t.check("a 423 on a GET is not retried either", r.error?.status === 423 && calls.length === 1);
+  r = await run([{ status: 401, body: { detail: "Sign in" } }], () => API._j("/api/x"));
+  t.check("a 401 keeps its status for the members' page to act on", r.error?.status === 401 && calls.length === 1);
+  r = await run([{ status: 404, body: {} }], () => API._j("/api/x"));
+  t.check("an error without a detail falls back to the status text", r.error?.message === "Status 404" && r.error.status === 404);
+
+  // ── extra headers (the members' app) and the content type
+  r = await run([{ status: 200, body: {} }], () => API.request("/team/x", {}, { "X-YAAP-Team": "1" }));
+  t.check("request() adds the members' header next to the JSON content type", calls[0].headers["X-YAAP-Team"] === "1" && calls[0].headers["Content-Type"] === "application/json");
+  r = await run(["net"], () => API.request("/team/x", { method: "post" }));
+  t.check("the method check is case-insensitive (a lower-case post is still a write)", calls.length === 1);
+
+  // ── a failure that is not "no answer" is not called offline
+  window.fetch = async () => { throw new DOMException("aborted", "AbortError"); };
+  r = await run([], () => API._j("/api/x"));
+  t.check("an abort is passed on as it is, not turned into 'offline'", r.error?.name === "AbortError" && !r.error.offline);
+});
+</script>

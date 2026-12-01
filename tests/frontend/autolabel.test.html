@@ -72,5 +72,11 @@ test(async t => {
   t.check("…and labels only the rejected images", JSON.stringify(sent?.image_ids) === "[2]" &&
     sent.replace_existing === true, sent);
   t.check("…with the duplicate overlap setting", sent?.max_overlap === 0.7, sent);
+  // ── a running job shows a progress bar
+  await t.go("#/p/1/autolabel", 300);
+  window.renderAlProgress({ status: "running", total: 8, processed: 2, images_labeled: 1, annotations_added: 3, skipped: [], log: "" });
+  const bar = document.querySelector("#alProgress .al-bar");
+  t.check("a running auto-label job shows a progress bar with the percentage", bar?.getAttribute("aria-valuenow") === "25" &&
+    bar.querySelector("i").style.width === "25%" && document.querySelector("#alProgress").textContent.includes("2/8 images · 25%"), bar?.outerHTML);
 });
 </script></body></html>

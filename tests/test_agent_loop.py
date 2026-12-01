@@ -7,11 +7,11 @@ import signal
 import subprocess
 
 import pytest
+from conftest import create_project
 
-from backend.db import Job, SessionLocal
+from backend.db import SessionLocal
 from backend.mcp import tools as T
 from backend.services import jobs, trainer
-from conftest import make_png_bytes
 
 BOX = {"x": 10, "y": 10, "w": 30, "h": 30}
 OTHER = {"x": 60, "y": 50, "w": 20, "h": 20}
@@ -47,11 +47,8 @@ def launch(monkeypatch):
 
 
 def _project(client, labeled=3, unlabeled=4):
-    pid = client.post("/api/projects", json={"name": "UP", "task_type": "detect"}).json()["id"]
-    cids = {n: client.post(f"/api/projects/{pid}/classes", json={"name": n}).json()["id"] for n in ("Battery", "USB")}
-    files = [("files", (f"{i}.png", make_png_bytes(100, 100, (i * 20 % 255, 9, 9)), "image/png"))
-             for i in range(labeled + unlabeled)]
-    ids = [c["id"] for c in client.post(f"/api/projects/{pid}/images", files=files).json()["created"]]
+    pid, ids_, ids = create_project(client, name="UP", classes=("Battery", "USB"), n_images=labeled + unlabeled)
+    cids = dict(zip(("Battery", "USB"), ids_))
     for iid in ids[:labeled]:                     # a person labels these
         client.put(f"/api/projects/{pid}/images/{iid}/annotations", json={"annotations": [
             {"class_id": cids["Battery"], "kind": "bbox", "data": BOX}]})
@@ -159,6 +156,17 @@ def test_find_all_asks_for_scope_confirmation_and_can_be_rolled_back(client, mon
     out = T.rollback_job(pid, r["data"]["job_id"])
     assert out["ok"] and out["data"]["removed"] == 4
     assert T.list_images(pid, status="new")["data"]["total"] == 4
+
+
+def test_find_all_can_try_the_prompts_on_a_sample_first(client, monkeypatch):
+    pid, cids, labeled, unlabeled = _project(client)
+    _sam(monkeypatch, {"coin cell battery": [BOX]})
+    T.set_class_guidelines(pid, cids["Battery"], prompts=["coin cell battery"])
+    assert T.start_find_all(pid, sample=-1)["error"]["code"] == "BAD_SAMPLE"
+    r = T.start_find_all(pid, sample=2)
+    assert r["ok"] and r["data"]["scope"] == 2
+    assert T.list_images(pid, status="new")["data"]["total"] == 2         # the other two are left for the full run
+    assert T.start_find_all(pid)["data"]["scope"] == 2
 
 
 # ── checking, then handing over ──────────────────────────────────────

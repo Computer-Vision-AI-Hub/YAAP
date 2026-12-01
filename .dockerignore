@@ -1,5 +1,19 @@
+# Not needed inside the image (the Dockerfile copies backend/, frontend/, the start scripts and the portable launcher).
 data/
+seg_models/
+tests/
+tools/
+notes/
+integrations/
+.github/
+docs/
+!docs/yaap-portable-launch.sh
+*.md
 __pycache__/
 *.pyc
 .git/
+.venv/
+.ruff_cache/
+.pytest_cache/
+.watcher.pid
 *.zip

@@ -7,7 +7,6 @@ This is a structural check, not a visual one: it says "counts and positions matc
 and the note on every image says so."""
 from __future__ import annotations
 
-import json
 from collections import Counter
 
 from ..db import ImageAsset, Project
@@ -15,8 +14,8 @@ from . import annotations as ann_svc
 from . import jobs, quality, rules, status
 from . import settings as settings_svc
 
-CHECKABLE = ("auto", "ready", "fix")    # nothing a person made or approved
-CHECK_FLAGS = ("missing_class", "extra_boxes", "stray_removed")
+CHECKABLE = status.MACHINE    # nothing a person made or approved
+CHECK_FLAGS = ("missing_class", "extra_boxes", "stray_removed", "size_outlier")
 NOTE_PREFIX = "Rule check"
 
 
@@ -31,7 +30,7 @@ def _contains(boxes: list[dict], box: dict) -> bool:
 
 
 def check_image(db, project: Project, im: ImageAsset, ruleset: dict[int, dict], names: dict[int, str], *,
-                actor: str, remove_stray: bool, route: bool, settings: dict) -> dict:
+                actor: str, remove_stray: bool, route: bool, settings: dict, job_id: int | None = None) -> dict:
     """→ {"removed": n, "missing": [...], "extra": [...], "status": new status or ""} for one image."""
     db.expire(im, ["annotations"])
     anns = list(im.annotations)
@@ -51,7 +50,7 @@ def check_image(db, project: Project, im: ImageAsset, ruleset: dict[int, dict], 
                 continue
             outer = boxes.get(container, [])
             if outer and not _contains(outer, b):             # no container at all is a gap, not a stray
-                ann_svc.remove(db, a, actor="agent" if actor == "agent" else "job")
+                ann_svc.remove(db, a, actor="agent" if actor == "agent" else "job", job_id=job_id)
                 removed += 1
         if removed:
             db.flush()
@@ -70,7 +69,24 @@ def check_image(db, project: Project, im: ImageAsset, ruleset: dict[int, dict], 
         elif n > rng[1]:
             extra.append(f"{names[cid]} ({n}, at most {rng[1]} in labeled images)")
 
+    odd = []                                   # outlines far from the size of the labeled ones (a background mask, a speck)
+    for cid, r in ruleset.items():
+        rng = r.get("area")
+        if not rng:
+            continue
+        n_odd = 0
+        for a in anns:
+            if a.class_id != cid or a.source == "manual":
+                continue
+            f = rules.shape_area_fraction(a.kind, a.data_obj, im.width, im.height)
+            if f is not None and not rng[0] <= f <= rng[1]:
+                n_odd += 1
+        if n_odd:
+            odd.append(f"{names[cid]} ({n_odd})")
+
     new_flags = []
+    if odd:
+        new_flags.append("size_outlier")
     if missing:
         new_flags.append("missing_class")
     if extra:
@@ -86,28 +102,34 @@ def check_image(db, project: Project, im: ImageAsset, ruleset: dict[int, dict], 
         parts.append("missing " + ", ".join(missing))
     if extra:
         parts.append("too many " + ", ".join(extra))
+    if odd:
+        parts.append("size far from the labeled ones: " + ", ".join(odd))
     if removed:
         parts.append(f"removed {removed} stray box(es) outside the class they always sit in")
-    problem = bool(missing or extra)
+    problem = bool(missing or extra or odd)
     note = (f"{NOTE_PREFIX} (learned from {n_ref} labeled images): " + "; ".join(parts) + "." if problem else
             f"{NOTE_PREFIX} passed (counts and positions match {n_ref} labeled images)"
-            + (f"; removed {removed} stray box(es)" if removed else "") + ". Not visually checked.")
+            + (f"; removed {removed} stray box(es)" if removed else "") + ". Not visually checked."
+            + (" With one class only counts and sizes can be checked — look at these." if len(names) == 1 else ""))
     old = (im.review_note or "").strip()
     im.review_note = note if (problem or not old or old.startswith(NOTE_PREFIX)) else f"{old} · {note}"
 
-    new_status = ""
+    new_status, before = "", im.status
     if route and anns:
         want = "fix" if problem else "ready"
         try:
             new_status = status.set_status(im, want, actor, settings=settings)
         except status.StatusError:
             new_status = ""
-    return {"removed": removed, "missing": missing, "extra": extra, "status": new_status, "problem": problem}
+    return {"removed": removed, "missing": missing, "extra": extra, "odd": odd, "status": new_status, "problem": problem,
+            "before": before}
 
 
 def check_images(db, project: Project, images: list[ImageAsset], *, actor: str = "agent", agent: str = "",
-                 remove_stray: bool = True, route: bool = True, job_id: int | None = None) -> dict:
-    """Check and route `images` (only the ones nobody approved). → counts and the ids that need work."""
+                 remove_stray: bool = True, route: bool = True, job_id: int | None = None, on_route=None) -> dict:
+    """Check and route `images` (only the ones nobody approved). → counts and the ids that need work.
+    on_route(image_id, status_before) is called for each image whose status the check changed — a job that runs
+    the check (the fill) records it, so rolling the job back puts those statuses back too."""
     try:
         ruleset = rules.ensure(project)
     except rules.RulesError as e:
@@ -118,24 +140,31 @@ def check_images(db, project: Project, images: list[ImageAsset], *, actor: str =
     settings = settings_svc.get(project)
     out = {"checked": 0, "ready": 0, "fix": 0, "stray_removed": 0, "skipped_not_checkable": 0,
            "problems": Counter(), "problem_image_ids": [], "review_image_ids": []}
+    from .team import locks
+    assigned = locks.locked_ids(db, [im.id for im in images])
     for im in images:
-        if im.status not in CHECKABLE or not im.annotations:
+        if im.status not in CHECKABLE or not im.annotations or im.id in assigned:
             out["skipped_not_checkable"] += 1
             continue
         r = check_image(db, project, im, ruleset, names, actor=actor, remove_stray=remove_stray, route=route,
-                        settings=settings)
+                        settings=settings, job_id=job_id)
         out["checked"] += 1
         out["stray_removed"] += r["removed"]
         for m in r["missing"]:
             out["problems"]["missing " + m.split(" (")[0]] += 1
         for x in r["extra"]:
             out["problems"]["too many " + x.split(" (")[0]] += 1
+        if r.get("odd"):
+            for x in r["odd"]:
+                out["problems"]["odd size " + x.split(" (")[0]] += 1
         if r["problem"]:
             out["problem_image_ids"].append(im.id)
         else:
             out["review_image_ids"].append(im.id)
         if r["status"] in ("ready", "fix"):
             out[r["status"]] += 1
+            if on_route:
+                on_route(im.id, r["before"])
     out["problems"] = dict(out["problems"])
     jobs.emit(db, project.id, "check.done",
               f"{agent or actor}: rule-checked {out['checked']} image(s) — {out['ready']} → ready, "

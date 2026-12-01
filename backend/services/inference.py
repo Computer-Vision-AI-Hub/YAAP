@@ -7,6 +7,7 @@ import functools
 from pathlib import Path
 
 from ..config import MODELS_DIR, PRETRAINED_MODELS, RFDETR_VARIANTS, RTDETR_VARIANTS
+from ..log import log
 
 KNOWN_ALIASES = frozenset([m for ms in PRETRAINED_MODELS.values() for m in ms] + RTDETR_VARIANTS)
 
@@ -38,6 +39,15 @@ def resolve_device(device: str) -> str:
 
 
 # ── model loading (cached) ───────────────────────────────────────────
+def _load_failure(weights: str, e: Exception) -> str:
+    """A pretrained model that is not on disk and could not be fetched: say what to do instead of showing the downloader's text."""
+    if not Path(weights).exists() and Path(weights).parent == MODELS_DIR:
+        return (f"'{Path(weights).name}' is not on this computer and could not be downloaded — is YAAP offline? "
+                "Download the file elsewhere and upload it under Auto-label → Weights, or copy it into data/models "
+                f"({str(e)[:120]})")
+    return f"Could not load model '{weights}': {e}"
+
+
 @functools.lru_cache(maxsize=4)
 def _load_yolo(weights: str):
     try:
@@ -47,7 +57,7 @@ def _load_yolo(weights: str):
     try:
         return YOLO(weights)
     except Exception as e:
-        raise InferenceError(f"Could not load model '{weights}': {e}") from e
+        raise InferenceError(_load_failure(weights, e)) from e
 
 
 @functools.lru_cache(maxsize=4)
@@ -59,7 +69,7 @@ def _load_rtdetr(weights: str):
     try:
         return RTDETR(weights)
     except Exception as e:
-        raise InferenceError(f"Could not load model '{weights}': {e}") from e
+        raise InferenceError(_load_failure(weights, e)) from e
 
 
 def is_rtdetr_arch(model_name: str, db=None) -> bool:
@@ -85,7 +95,7 @@ def _load_rfdetr(variant: str):
     try:
         from rfdetr.util.coco_classes import COCO_CLASSES  # type: ignore
         names = COCO_CLASSES
-    except Exception:
+    except ImportError:
         names = {}
     return model, names
 
@@ -109,6 +119,45 @@ def resolve_weights(model_name: str, db=None) -> str:
     return alias_path(model_name)
 
 
+def model_task(model_name: str, db=None) -> str | None:
+    """detect | segment | classify for a pretrained alias or a stored weight; None when unknown (RF-DETR: detect)."""
+    from ..config import PRETRAINED_MODELS, RFDETR_VARIANTS, RTDETR_VARIANTS
+    if model_name.startswith("weight:") and db is not None:
+        from ..db import ModelWeight
+        try:
+            w = db.get(ModelWeight, int(model_name.split(":", 1)[1]))
+        except ValueError:
+            return None
+        return (w.task or "detect") if w else None
+    for task, names in PRETRAINED_MODELS.items():
+        if model_name in names:
+            return task
+    return "detect" if model_name in RFDETR_VARIANTS + RTDETR_VARIANTS else None
+
+
+def check_task(model_name: str, project_task: str, db=None):
+    """A model of another task would run and find nothing (or train something else): refuse it up front."""
+    t = model_task(model_name, db)
+    if t and t != project_task:
+        raise InferenceError(f"'{model_name}' is a {t} model, but this is a {project_task} project — pick a {project_task} model.")
+
+
+def alias_present(name: str) -> bool:
+    """Is this pretrained alias already on this computer (in data/models)? Otherwise its first use downloads it."""
+    return name not in KNOWN_ALIASES or Path(alias_path(name)).exists()
+
+
+def announce_download(db, project_id: int, model_name: str):
+    """Before a run starts: if the model has to be downloaded first, say so in the project's Activity — it is the only
+    thing YAAP fetches from the internet without being asked, and an offline machine would otherwise fail silently."""
+    if alias_present(model_name):
+        return
+    from . import jobs
+    jobs.emit(db, project_id, "model.download",
+              f"{model_name} is not on this computer yet — it is downloaded now (first use, once). Offline? Upload the "
+              "weights under Auto-label → Weights or put the file in data/models.")
+
+
 def alias_path(name: str) -> str:
     """A pretrained alias → its file in MODELS_DIR: used as-is when preloaded (PRELOAD_MODELS / start.sh put
     it there), otherwise ultralytics downloads it to exactly that path. A bare alias would be looked up in
@@ -126,7 +175,7 @@ def use_models_dir():
         if Path(str(SETTINGS.get("weights_dir", ""))).resolve() != MODELS_DIR.resolve():
             SETTINGS.update(weights_dir=str(MODELS_DIR))
     except Exception:          # no ultralytics / read-only settings file: lookups just stay as they were
-        pass
+        log.info("ultralytics settings not updated — weights are looked up where they were", exc_info=True)
 
 
 # ── prediction → YAAP annotation dicts ───────────────────────────────

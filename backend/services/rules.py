@@ -8,13 +8,15 @@ import json
 from collections import defaultdict
 
 from ..db import ImageAsset, LabelClass, Project
-from . import jobs
+from . import geometry, jobs, status
 
-HUMAN_STATUSES = ("labeled", "approved")    # a person made or checked these
+HUMAN_STATUSES = status.PERSON    # a person made or checked these
 MIN_IMAGES = 5            # fewer labeled images say nothing about "usually"
 REQUIRED_RATE = 0.9       # in at least this share of labeled images → expected on every image
 INSIDE_RATE = 0.9         # at least this share of a class's boxes lie inside the other class's box
 MIN_BOXES_FOR_INSIDE = 5
+MIN_OBJECTS_FOR_SIZE = 8  # fewer labeled objects of a class say nothing about its size
+SIZE_MARGIN = (0.4, 2.5)  # the learned range is the labeled min / max, widened by this: only gross outliers count
 
 
 class RulesError(ValueError):
@@ -27,6 +29,19 @@ def reference(project: Project) -> list[ImageAsset]:
     """The images rules are learned from: a person's, with at least one box."""
     return [im for im in project.images if im.status in HUMAN_STATUSES and im.annotations
             and any(jobs.box_of(a.kind, a.data_obj) for a in im.annotations)]
+
+
+def shape_area_fraction(kind: str, data: dict, width: int, height: int) -> float | None:
+    """The area of an outline (or box) as a share of the image — comparable between images of different sizes."""
+    if not width or not height:
+        return None
+    if kind == "polygon" and data.get("points"):
+        a = geometry.area(data["points"])
+    elif kind == "bbox":
+        a = data["w"] * data["h"]
+    else:
+        return None
+    return a / (width * height)
 
 
 def _center_in(box: dict, outer: dict) -> bool:
@@ -62,6 +77,10 @@ def learn(project: Project) -> dict[int, dict]:
         rule = {"learned_from": n, "images_with": len(counts), "present_rate": round(rate, 3),
                 "required": bool(counts) and rate >= REQUIRED_RATE,
                 "count": [min(counts), max(counts)] if counts else None, "inside": None}
+        sizes = [f for im in refs for a in im.annotations if a.class_id == c.id
+                 for f in [shape_area_fraction(a.kind, a.data_obj, im.width, im.height)] if f]
+        if len(sizes) >= MIN_OBJECTS_FOR_SIZE:
+            rule["area"] = [round(min(sizes) * SIZE_MARGIN[0], 8), round(min(1.0, max(sizes) * SIZE_MARGIN[1]), 8)]
         total = sum(counts)
         if total >= MIN_BOXES_FOR_INSIDE:
             best = None                        # the outermost class that holds (almost) all of this one's boxes
@@ -124,8 +143,17 @@ def normalize(project: Project, raw: dict, current: dict | None = None) -> dict:
             if v is not None and v not in known:
                 raise RulesError("CLASS_NOT_IN_PROJECT", f"rules.inside: class {v} is not in this project.")
             out[k] = v
+        elif k == "area":
+            if v is None:
+                out[k] = None
+            elif (not isinstance(v, (list, tuple)) or len(v) != 2 or any(isinstance(x, bool) or not isinstance(x, (int, float))
+                                                                         for x in v)
+                  or not 0 <= v[0] <= v[1] <= 1):
+                raise RulesError("INVALID_INPUT", "rules.area must be [min, max] as shares of the image, 0 ≤ min ≤ max ≤ 1.")
+            else:
+                out[k] = [float(v[0]), float(v[1])]
         else:
-            raise RulesError("INVALID_INPUT", f"Unknown rule “{k}”. Use required, count, inside.")
+            raise RulesError("INVALID_INPUT", f"Unknown rule “{k}”. Use required, count, inside, area.")
     return out
 
 

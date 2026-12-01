@@ -1,0 +1,5 @@
+# Everything needed to test and lint YAAP (on top of requirements.txt). Exact versions, like requirements.txt.
+# Developers only: the images users get don't contain it; CI and the local test image (Dockerfile.test) install it.
+pytest==9.2.0
+httpx==0.28.1        # FastAPI's TestClient
+ruff==0.17.6         # lint only (ruff.toml); `ruff format` is not used

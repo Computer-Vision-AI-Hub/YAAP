@@ -21,10 +21,7 @@ def _prompts(c) -> list:
 
 def coverage(db, project: Project) -> dict:
     classes = list(project.classes)
-    try:
-        ruleset = {c.id: rules.get(c) for c in classes}
-    except Exception:
-        ruleset = {}
+    ruleset = {c.id: rules.get(c) for c in classes}     # (an unreadable rule reads as none)
     human = {"labeled", "approved"}
     per = {c.id: {"human_images": 0, "human_objects": 0, "machine": Counter(), "images_with": set()} for c in classes}
     by_status = Counter(im.status for im in project.images)
@@ -88,7 +85,7 @@ def _stage(db, project: Project, rows: list[dict], by_status: Counter) -> tuple[
         return ("label_missing", "Label about %d more images that contain: %s — SAM 3 prompts could not find "
                                  "them and a model needs examples." % (NEED_FOR_FILL, ", ".join(r["class"] for r in thin)),
                 "person")
-    last = (db.query(BootstrapRun).filter(BootstrapRun.project_id == project.id, BootstrapRun.status == "done",
+    last = (db.query(BootstrapRun).filter(BootstrapRun.project_id == project.id, BootstrapRun.status.in_(("done", "partial")),
                                           BootstrapRun.config.like('%"fill_missing"%'))
             .order_by(BootstrapRun.id.desc()).first())
     seen = 0

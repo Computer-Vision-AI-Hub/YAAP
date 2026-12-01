@@ -1,0 +1,36 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>images-actions</title>
+<script src="harness.js"></script>
+<script>
+// The tile buttons on the Images page: ✓ on a sent-back (Needs fix) image asks first, it never approves one silently.
+test(async t => {
+  const PROJECT = { id: 1, name: "P", task_type: "detect", image_count: 2, annotated_count: 2,
+    classes: [{ id: 1, name: "cat", color: "#f00" }] };
+  const IMAGES = [
+    { id: 1, filename: "fix.png", width: 100, height: 100, status: "fix", annotation_count: 1, split: "", review_note: "box too wide" },
+    { id: 2, filename: "lab.png", width: 100, height: 100, status: "labeled", annotation_count: 1, split: "" }];
+  const patches = [];
+  await t.boot({ routes: [
+    ["GET", /\/api\/projects$/, () => []],
+    ["GET", /\/api\/projects\/1$/, () => PROJECT],
+    ["GET", /\/images$/, () => IMAGES.map(x => ({ ...x }))],
+    ["PATCH", /\/images\/(\d+)$/, (url, body) => { patches.push([+url.match(/images\/(\d+)$/)[1], body.status]); return { ...IMAGES[0], ...body }; }],
+  ] });
+  const q = s => document.querySelector(s);
+  let asked = []; const realConfirm = window.confirm;
+  window.confirm = msg => { asked.push(msg); return false; };
+  S.qcFilter = "fix"; await t.go("#/p/1/images");
+  q('[data-approve="1"]').click(); await t.sleep(80);
+  t.check("✓ on a Needs-fix tile asks first, naming the reviewer's note", asked.length === 1 && asked[0].includes("box too wide"), asked);
+  t.check("…and answering No approves nothing", patches.length === 0, patches);
+  window.confirm = () => true;
+  q('[data-approve="1"]').click(); await t.sleep(80);
+  t.check("answering Yes approves it", patches.length === 1 && patches[0][1] === "approved", patches);
+  window.confirm = msg => { asked.push("unexpected: " + msg); return true; };
+  asked = []; S.qcFilter = "labeled"; await t.go("#/p/1/classes"); await t.go("#/p/1/images");
+  q('[data-approve="2"]').click(); await t.sleep(80);
+  t.check("✓ on an ordinary labeled tile does not ask", asked.length === 0, asked);
+  window.confirm = realConfirm;
+});
+</script>

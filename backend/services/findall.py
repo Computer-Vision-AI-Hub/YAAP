@@ -8,9 +8,10 @@ import json
 from sqlalchemy.exc import OperationalError
 
 from ..db import AutolabelJob, ImageAsset, Project, Proposal, SessionLocal
+from ..log import log as _logger
 from ..schemas import FindAllRequest
 from . import annotations as ann_svc
-from . import jobs, sam, storage
+from . import jobs, sam, status, storage
 
 
 class FindAllError(ValueError):
@@ -30,8 +31,11 @@ def start(db, p: Project, req: FindAllRequest, *, actor: str = "human", agent: s
     """Validate and register a run. → (its AutolabelJob, image ids in scope); the caller schedules run().
     A retried call with the same request_key returns the first run and no image ids (nothing to schedule)."""
     again = jobs.find_by_key(db, p.id, request_key)
-    if again is not None and again.ref_table == "autolabel_jobs":
-        return db.get(AutolabelJob, again.ref_id), []
+    if isinstance(again, AutolabelJob):
+        return again, []
+    busy = jobs.busy_with(db, p.id)
+    if busy:
+        raise FindAllError("JOB_RUNNING", busy)
     if p.task_type == "classify":
         raise FindAllError("NOT_FOR_CLASSIFY", "Find-all produces boxes/polygons — not available for classification projects.")
     if req.model_name not in sam.SAM_MODELS:
@@ -51,14 +55,11 @@ def start(db, p: Project, req: FindAllRequest, *, actor: str = "human", agent: s
         raise FindAllError("NO_IMAGES", "No images match — nothing to search.")
     label = ("generic objects" if req.mode == "generic" else
              f"“{targets[0].text}”" if len(targets) == 1 else f"{len(targets)} classes")
-    job = AutolabelJob(project_id=p.id, model_name=f"{req.model_name} · {label}",
-                       total=len(images), status="running")
-    db.add(job); db.flush()
-    job.job_id = jobs.open_job(db, p.id, "find_proposals" if req.mode == "generic" else "find_all",
-                               total=len(images), actor=actor, agent=agent,
-                               params={"model_name": req.model_name, "mode": req.mode, "label": label,
-                                       "conf": req.conf, "phrases": [t.text for t in targets]},
-                               request_key=request_key, ref_table="autolabel_jobs", ref_id=job.id).id
+    job = jobs.open_job(db, p.id, "find_proposals" if req.mode == "generic" else "find_all",
+                        total=len(images), actor=actor, agent=agent,
+                        params={"model_name": req.model_name, "mode": req.mode, "label": label,
+                                "conf": req.conf, "phrases": [t.text for t in targets]},
+                        request_key=request_key, cls=AutolabelJob, model_name=f"{req.model_name} · {label}")
     db.commit()
     return job, [im.id for im in images]
 
@@ -126,17 +127,16 @@ def _run_generic(pid: int, jid: int, image_ids: list[int], req: FindAllRequest):
             if job.job_id:
                 jobs.Tracker(db, job.job_id).step(job.processed)
             db.commit()
-        job.status = "done"
         if job.job_id:
             jobs.close_job(db, job.job_id, "cancelled" if cancelled else "done",
                            result={"images": job.images_labeled, "proposals": job.annotations_added,
                                    "skipped": len(skipped)})
         db.commit()
     except Exception as e:
+        _logger.exception("background job failed")
         db.rollback()
         job = db.get(AutolabelJob, jid)
         if job:
-            job.status, job.error = "failed", str(e)
             if job.job_id:
                 jobs.close_job(db, job.job_id, "failed", error=str(e))
             db.commit()
@@ -196,17 +196,19 @@ def run(pid: int, jid: int, image_ids: list[int], req: FindAllRequest):
             if tracker:
                 tracker.step(job.processed)
             db.commit()
-        job.status = "done"
         if job.job_id:
             jobs.close_job(db, job.job_id, "cancelled" if cancelled else "done", states=tracker.states,
                            result={"images_labeled": job.images_labeled, "annotations_added": job.annotations_added,
-                                   "skipped": len(skipped), "labeled_image_ids": labeled[:2000]})
+                                   "skipped": len(skipped), "labeled_image_ids": labeled[:2000],
+                                   # images a person had labeled or approved: new boxes make them unchecked again
+                                   "back_to_review": {s: sum(1 for i in labeled if seen.get(i) == s)
+                                                      for s in status.PERSON}})
         db.commit()
     except Exception as e:
+        _logger.exception("background job failed")
         db.rollback()
         job = db.get(AutolabelJob, jid)
         if job:
-            job.status, job.error = "failed", str(e)
             if job.job_id:
                 jobs.close_job(db, job.job_id, "failed", error=str(e))
             db.commit()
@@ -239,9 +241,11 @@ def _save_matches(db, job, im, n, by_phrase, seen_status, targets, task, req, la
                         source_model=req.model_name, job_id=job.job_id or None)
             added += 1
         if added:
-            im.status = "auto"
+            status.set_status(im, status.AUTO, "job")
             labeled.append(im.id)
             job.images_labeled += 1
             job.annotations_added += added
         log.append(f"[{n}/{job.total}] {im.filename} — {added} match(es)"
-                   + (f", {dropped} duplicate(s) skipped" if dropped else ""))
+                   + (f", {dropped} duplicate(s) skipped" if dropped else "")
+                   + (f" · was {seen_status}, now auto: the new boxes need a review"
+                      if added and seen_status in status.PERSON else ""))

@@ -1,0 +1,106 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>sam-dedup</title>
+<script src="harness.js"></script>
+<script>
+// SAM in the editor leaves out objects that already have a shape (S and E), and the E walk-through never throws
+// labelled objects away: Esc, another tool and the next image all keep them.
+test(async t => {
+  const classes = [1, 2, 3].map(i => ({ id: i, name: `c${i}`, color: "#f00" }));
+  const PROJECT = { id: 1, name: "P", task_type: "detect", image_count: 2, annotated_count: 0, classes };
+  const IMAGES = [1, 2].map(id => ({ id, filename: `i${id}.png`, width: 200, height: 200, status: "new", annotation_count: 0, split: "" }));
+  const server = { 1: [], 2: [] };
+  let nextId = 100, confirms = 0;
+  const puts = [];
+  const box = (x, y, w, h, score = 0.9) => ({ polygon: [[x, y], [x + w, y], [x + w, y + h], [x, y + h]], bbox: { x, y, w, h }, score, label: "" });
+  let pointResults = [], exemplarResults = [];
+  await t.boot({ routes: [
+    ["GET", /\/api\/projects$/, () => []],
+    ["GET", /\/api\/projects\/1$/, () => PROJECT],
+    ["GET", /\/images$/, () => IMAGES.map(x => ({ ...x }))],
+    ["GET", /\/images\/(\d+)\/annotations$/, url => server[+url.match(/images\/(\d+)\//)[1]].map(a => ({ ...a }))],
+    ["PUT", /\/images\/(\d+)\/annotations$/, (url, body) => {
+      const iid = +url.match(/images\/(\d+)\//)[1];
+      puts.push({ iid, n: body.annotations.length });
+      server[iid] = body.annotations.map(a => ({ ...a, id: nextId++ }));
+      return { annotations: server[iid], status: server[iid].length ? "labeled" : "new", dropped_unknown_class: 0 };
+    }],
+    ["PATCH", /\/images\/(\d+)$/, (url, body) => ({ ...IMAGES.find(x => x.id === +url.match(/images\/(\d+)$/)[1]), status: body.status })],
+    ["POST", /\/images\/\d+\/sam$/, (url, body) => ({ results: (body.prompt.type === "exemplar" ? exemplarResults : pointResults).map(r => ({ ...r })) })],
+    ["POST", /\/sam\/warmup$/, () => ({ ok: true })],
+    ["GET", /\/sam\/models$/, () => ({ models: [{ name: "sam3.pt", label: "SAM 3" }], ultralytics: true })],
+  ] });
+  window.confirm = () => { confirms++; return true; };
+
+  const at = (ed, ix, iy) => { const r = ed.cv.getBoundingClientRect(), [sx, sy] = ed.toScr(ix, iy);
+    return { clientX: r.left + sx, clientY: r.top + sy, button: 0, detail: 1 }; };
+  const drag = (ed, x0, y0, x1, y1) => { ed._down(at(ed, x0, y0)); ed._move(at(ed, x1, y1)); ed._up(); };
+  const click = (ed, x, y) => { ed._down(at(ed, x, y)); ed._up(); };
+  const press = key => document.body.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+  const hint = () => document.querySelector("#samHint")?.textContent || "";
+
+  S.curImage = 0; await t.go("#/p/1/classes", 50); await t.go("#/p/1/annotate", 250);
+  let ed = S.editor;
+  // a person's loose box around an object (10–60), and the board-like big box (0–200) it sits on
+  ed.setTool("bbox"); drag(ed, 10, 10, 60, 60); press("1");
+  drag(ed, 1, 1, 199, 199); press("2");
+  t.check("two boxes drawn by hand", ed.anns.length === 2, ed.anns.length);
+
+  // ── S: a tight mask inside the person's looser box is the same object
+  ed.setTool("sam"); await t.sleep(50);
+  pointResults = [box(15, 15, 40, 40)];
+  click(ed, 30, 30); await t.sleep(150);
+  t.check("S: a mask inside a box that already holds this object is left out", ed.samPending.length === 0, ed.samPending.length);
+  t.check("…and the hint says so", /already has a box/.test(hint()), hint());
+  // a small part inside the big box is a nested object, not a duplicate of the big one
+  pointResults = [box(100, 120, 20, 20)];
+  click(ed, 110, 130); await t.sleep(150);
+  t.check("S: a small object inside a big box is kept (nested, e.g. a chip on the board)", ed.samPending.length === 1, ed.samPending.length);
+  ed.clearSam();
+
+  // ── E: find all like this, twice — the second run leaves out what the first one labelled
+  pointResults = [box(100, 120, 20, 20)];
+  exemplarResults = [box(14, 14, 42, 42), box(100, 120, 20, 20), box(140, 120, 20, 20), box(70, 150, 20, 20)];
+  drag(ed, 98, 118, 122, 142); await t.sleep(150);
+  press("e"); await t.sleep(200);
+  t.check("E: the match inside the person's box is left out, 3 new ones walk", ed.samPending.length === 3, ed.samPending.length);
+  await t.sleep(350);                                  // the glide to the object
+  const centred = () => {
+    const r = ed.samPending.find(x => x.cur).bbox, [x0, y0] = ed.toScr(r.x, r.y), [x1, y1] = ed.toScr(r.x + r.w, r.y + r.h);
+    const panel = document.querySelector("#samLabelPick"), freeW = ed.cv.clientWidth - (panel.hidden ? 0 : panel.offsetWidth + 28);
+    return { dx: Math.abs((x0 + x1) / 2 - freeW / 2), dy: Math.abs((y0 + y1) / 2 - ed.cv.clientHeight / 2), size: Math.max(x1 - x0, y1 - y0) };
+  };
+  let c = centred();
+  t.check("the object being labeled is centred in the free area (left of the class panel)", c.dx < 4 && c.dy < 4, c);
+  t.check("…and a small one is zoomed in so it can be seen", c.size >= 110, c);
+  press("3"); await t.sleep(350);
+  t.check("one labelled, the walk goes on", ed.samPending.filter(r => r.cls).length === 1);
+  c = centred();
+  t.check("…and the next object glides to the centre", c.dx < 4 && c.dy < 4, c);
+  press("Escape"); await t.sleep(50);
+  t.check("Esc keeps the labelled one — no question asked", ed.anns.length === 3 && confirms === 0, { n: ed.anns.length, confirms });
+  drag(ed, 98, 118, 122, 142); await t.sleep(150);
+  press("e"); await t.sleep(200);
+  t.check("E again: the object labelled before is left out too", ed.samPending.length === 2, ed.samPending.length);
+
+  // ── switching tool mid-walk keeps the labelled ones
+  press("1"); await t.sleep(30);
+  ed.setTool("bbox"); await t.sleep(30);
+  t.check("another tool mid-walk keeps the labelled one", ed.anns.length === 4 && ed.samPending.length === 0, ed.anns.length);
+
+  // ── the next image mid-walk keeps — and saves — the labelled ones
+  ed.setTool("sam"); await t.sleep(50);
+  exemplarResults = [box(150, 20, 20, 20)];
+  drag(ed, 148, 18, 172, 42); await t.sleep(150);
+  press("e"); await t.sleep(200);
+  press("2"); await t.sleep(30);                    // the only match: labelling it ends the walk by itself
+  t.check("labelling the last match finishes the walk", ed.anns.length === 5, ed.anns.length);
+  exemplarResults = [box(20, 150, 20, 20), box(60, 170, 15, 15)];
+  drag(ed, 18, 148, 42, 172); await t.sleep(150);
+  press("e"); await t.sleep(200);
+  press("1"); await t.sleep(30);
+  document.querySelector("#nextImg").click(); await t.sleep(300);
+  t.check("moving to the next image mid-walk saves the labelled one", server[1].length === 6 && S.curImage === 1,
+    { saved: server[1].length, cur: S.curImage });
+});
+</script>

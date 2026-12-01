@@ -6,13 +6,21 @@ import datetime as dt
 import json
 import random
 
-from ..config import RFDETR_VARIANTS
-from ..db import AutolabelJob, DatasetVersion, ImageAsset, ImageScore, LabelClass, Project, SessionLocal, next_class_index
-from . import annotations, exporter, inference, jobs, storage
+from ..config import PALETTE, RFDETR_VARIANTS
+from ..db import (
+    AutolabelJob,
+    DatasetVersion,
+    ImageAsset,
+    ImageScore,
+    LabelClass,
+    Project,
+    SessionLocal,
+    next_class_index,
+)
+from ..log import log
+from . import annotations, exporter, inference, jobs, status, storage
 
-PALETTE = ["#FFC53D", "#4CC38A", "#52A9FF", "#E5484D", "#BF7AF0",
-           "#F76808", "#1FD8A4", "#FF8DCC", "#96C7F2", "#F0C000"]
-UNCHECKED_STATUSES = ("new", "auto", "ready")
+UNCHECKED_STATUSES = status.UNCHECKED
 
 
 class AutolabelError(ValueError):
@@ -30,9 +38,13 @@ def check_model(db, model_name: str):
         raise AutolabelError("MODEL_NOT_FOUND", str(e))
 
 
+# the Auto-label page's words for a run's status: it only tells running, failed and finished apart
+_AL_SHOWN = {"queued": "running", "partial": "done", "interrupted": "failed", "rolled_back": "done"}
+
+
 def serialize_autolabel_job(j: AutolabelJob) -> dict:
     return {"id": j.id, "project_id": j.project_id, "model_name": j.model_name,
-            "status": j.status, "total": j.total, "processed": j.processed,
+            "status": _AL_SHOWN.get(j.status, j.status), "job_status": j.status, "total": j.total, "processed": j.processed,
             "images_labeled": j.images_labeled, "annotations_added": j.annotations_added,
             "skipped": json.loads(j.skipped or "[]"), "log": j.log, "error": j.error,
             "job_id": j.job_id or None, "created_at": j.created_at.isoformat()}
@@ -65,25 +77,29 @@ def start(db, project: Project, req, *, actor: str = "human", agent: str = "",
     """Validate and register a run. → (its AutolabelJob, the image ids in scope). The caller
     schedules run() — nothing is processed here."""
     again = jobs.find_by_key(db, project.id, request_key)
-    if again is not None and again.ref_table == "autolabel_jobs":
-        return db.get(AutolabelJob, again.ref_id), []
+    if isinstance(again, AutolabelJob):
+        return again, []
+    busy = jobs.busy_with(db, project.id)
+    if busy:
+        raise AutolabelError("JOB_RUNNING", busy)
     images = scope(db, project, req)
     if not images:
         raise AutolabelError("NO_IMAGES", "No images to label")
     check_model(db, req.model_name)
+    try:
+        inference.check_task(req.model_name, project.task_type, db)
+    except inference.InferenceError as e:
+        raise AutolabelError("WRONG_TASK", str(e))
+    inference.announce_download(db, project.id, req.model_name)
     known = {c.name for c in project.classes}
     bad = sorted({v for v in (getattr(req, "class_map", None) or {}).values() if v and v not in known})
     if bad:
         raise AutolabelError("CLASS_NOT_IN_PROJECT", f"class_map points at classes this project doesn't have: "
                                                      f"{', '.join(bad)}")
-    aj = AutolabelJob(project_id=project.id, model_name=req.model_name, total=len(images))
-    db.add(aj)
-    db.flush()
     params = req.model_dump()
     params["image_ids"] = [] if len(images) > 200 else [im.id for im in images]
-    j = jobs.open_job(db, project.id, "autolabel", total=len(images), params=params, actor=actor, agent=agent,
-                      request_key=request_key, ref_table="autolabel_jobs", ref_id=aj.id)
-    aj.job_id = j.id
+    aj = jobs.open_job(db, project.id, "autolabel", total=len(images), params=params, actor=actor, agent=agent,
+                       request_key=request_key, cls=AutolabelJob, model_name=req.model_name)
     db.commit()
     return aj, [im.id for im in images]
 
@@ -195,7 +211,7 @@ def run(pid: int, autolabel_job_id: int, req, image_ids: list[int] | None = None
                             added += 1
                         if tracker:
                             tracker.touched(im.id, seen[im.id])
-                        im.status = "auto"
+                        status.set_status(im, status.AUTO, "job")
                         labeled_ids.append(im.id)
                         job.images_labeled += 1
                         job.annotations_added += added
@@ -208,8 +224,6 @@ def run(pid: int, autolabel_job_id: int, req, image_ids: list[int] | None = None
             if tracker:
                 tracker.step(job.processed)
             db.commit()
-
-        job.status = "done"
         job.log = "\n".join(log_lines)
         if job_id:
             jobs.close_job(db, job_id, "cancelled" if cancelled else "done", states=tracker.states,
@@ -217,11 +231,10 @@ def run(pid: int, autolabel_job_id: int, req, image_ids: list[int] | None = None
                                    "skipped": len(skipped), "labeled_image_ids": labeled_ids[:2000]})
         db.commit()
     except Exception as e:
+        log.exception("background job failed")
         db.rollback()
         job = db.get(AutolabelJob, autolabel_job_id)
         if job:
-            job.status = "failed"
-            job.error = str(e)
             if job.job_id:
                 jobs.close_job(db, job.job_id, "failed", error=str(e))
             db.commit()
@@ -238,13 +251,8 @@ def start_scoring(db, project: Project, req, *, actor: str = "human", agent: str
     images = [im for im in project.images if not req.only_unannotated or im.status in UNCHECKED_STATUSES]
     if not images:
         raise AutolabelError("NO_IMAGES", "No images to score.")
-    aj = AutolabelJob(project_id=project.id, model_name=f"uncertainty · {req.model_name}",
-                      total=len(images), status="running")
-    db.add(aj)
-    db.flush()
-    j = jobs.open_job(db, project.id, "score", total=len(images), params=req.model_dump(), actor=actor,
-                      agent=agent, ref_table="autolabel_jobs", ref_id=aj.id)
-    aj.job_id = j.id
+    aj = jobs.open_job(db, project.id, "score", total=len(images), params=req.model_dump(), actor=actor,
+                       agent=agent, cls=AutolabelJob, model_name=f"uncertainty · {req.model_name}")
     db.commit()
     return aj, [im.id for im in images]
 
@@ -284,16 +292,15 @@ def run_scoring(pid: int, autolabel_job_id: int, image_ids: list[int], req):
             if tracker:
                 tracker.step(job.processed)
             db.commit()
-        job.status = "done"
         if job_id:
             jobs.close_job(db, job_id, "cancelled" if cancelled else "done",
                            result={"scored": job.images_labeled, "skipped": len(skipped)})
         db.commit()
     except Exception as e:
+        log.exception("background job failed")
         db.rollback()
         job = db.get(AutolabelJob, autolabel_job_id)
         if job:
-            job.status, job.error = "failed", str(e)
             if job.job_id:
                 jobs.close_job(db, job.job_id, "failed", error=str(e))
             db.commit()

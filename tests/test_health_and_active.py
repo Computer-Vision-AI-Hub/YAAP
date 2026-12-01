@@ -3,19 +3,14 @@ active-learning scoring. Models are mocked — only the plumbing is checked."""
 import json
 
 import yaml
-from conftest import make_png_bytes
+from conftest import create_project, make_png_bytes
 
 from backend.db import DatasetVersion, SessionLocal
 from backend.services import exporter, health
 
 
 def _project(client, task="detect", n_images=1):
-    pid = client.post("/api/projects", json={"name": "P", "task_type": task}).json()["id"]
-    cid = client.post(f"/api/projects/{pid}/classes", json={"name": "port"}).json()["id"]
-    ids = []
-    for i in range(n_images):
-        files = [("files", (f"a{i}.png", make_png_bytes(100, 100), "image/png"))]
-        ids.append(client.post(f"/api/projects/{pid}/images", files=files).json()["created"][0]["id"])
+    pid, (cid,), ids = create_project(client, task=task, classes=("port",), n_images=n_images, color_step=0, filename="a{i}.png")
     return pid, cid, ids
 
 
@@ -166,6 +161,7 @@ def test_scoring_job_ranks_images(client, monkeypatch):
 # ── SAM GPU memory handling ──────────────────────────────────────────
 def test_find_all_retries_smaller_on_oom_then_reports_clearly(monkeypatch):
     import pytest
+
     from backend.services import sam
     sides = []
 
@@ -263,3 +259,20 @@ def test_generic_mode_needs_no_classes(client, monkeypatch):
     client.post(f"/api/projects/{pid}/images", files=files)
     r = client.post(f"/api/projects/{pid}/sam/find-all", json={"mode": "generic"})
     assert r.status_code == 200      # default phrases; no class required
+
+
+
+def test_warmup_is_instant_when_sam_is_already_loaded(monkeypatch):
+    """The editor warms SAM up every time it opens: once loaded, that must not move the models again (it took 5 s
+    and dropped the cached image, so the first click after it took 2.6 s instead of 0.2 s)."""
+    from backend.services import sam
+    monkeypatch.setattr(sam, "_device", lambda d: "cuda:0")
+    monkeypatch.setattr(sam, "_loaded", {"prompt": object(), "concept": object()})
+    monkeypatch.setattr(sam, "_on", {"prompt": "cuda:0", "concept": "cpu"})
+
+    def boom(*a, **k):
+        raise AssertionError("models moved again")
+    monkeypatch.setattr(sam, "_use", boom)
+    assert sam.warmup("sam3.pt") == {"ok": True, "already": True}
+    sam._on["prompt"] = "cpu"                         # parked for a training run: a real warm-up is needed again
+    assert not sam.is_warm("sam3.pt")

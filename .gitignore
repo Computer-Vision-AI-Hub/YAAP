@@ -5,3 +5,7 @@ __pycache__/
 seg_models/*
 .watcher.pid
 .pytest_cache/
+.ruff_cache/
+notes/
+CLAUDE.md
+Dockerfile.test

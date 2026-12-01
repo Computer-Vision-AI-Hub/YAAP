@@ -4,7 +4,7 @@ test-split images, for visualization only — nothing gets saved.
 inference.predict() is monkeypatched (same convention as test_autolabel.py):
 this suite deliberately doesn't depend on a real model being loaded.
 """
-from conftest import make_png_bytes
+from conftest import create_project, put_annotations
 
 
 def _fake_predict(model_name, path, task_type, conf, iou, device, db):
@@ -13,19 +13,12 @@ def _fake_predict(model_name, path, task_type, conf, iou, device, db):
 
 
 def _project_with_images(client, n=3, splits=None):
-    pid = client.post("/api/projects", json={"name": "P", "task_type": "detect"}).json()["id"]
-    cid = client.post(f"/api/projects/{pid}/classes", json={"name": "cat"}).json()["id"]
-    image_ids = []
-    for i in range(n):
-        files = [("files", (f"img{i}.png", make_png_bytes(100, 100), "image/png"))]
-        iid = client.post(f"/api/projects/{pid}/images", files=files).json()["created"][0]["id"]
+    pid, (cid,), image_ids = create_project(client, n_images=n, color_step=0, filename="img{i}.png")
+    for iid in image_ids:
         # exporter.generate() only considers annotated + approved images before
         # splitting — mirror that here so the version actually has a test split
-        client.put(f"/api/projects/{pid}/images/{iid}/annotations",
-                   json={"annotations": [{"class_id": cid, "kind": "bbox",
-                                           "data": {"x": 10, "y": 10, "w": 20, "h": 20}}]})
+        put_annotations(client, pid, iid, [{"class_id": cid, "kind": "bbox", "data": {"x": 10, "y": 10, "w": 20, "h": 20}}])
         client.patch(f"/api/projects/{pid}/images/{iid}", json={"status": "approved"})
-        image_ids.append(iid)
     cfg = {"splits": splits} if splits else {}
     vid = client.post(f"/api/projects/{pid}/versions", json={"name": "v1", **cfg}).json()["id"]
     return pid, cid, image_ids, vid

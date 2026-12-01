@@ -7,7 +7,7 @@ import statistics
 from collections import Counter, defaultdict
 
 from ..db import ImageAsset, Project
-from . import jobs
+from . import jobs, status
 
 # flag → how much it raises priority (0..1). Flags a model/agent sets elsewhere keep their place here.
 FLAGS = {
@@ -64,6 +64,13 @@ def set_flags(im: ImageAsset, flags: list[str]):
     im.review_priority = priority(flags, min(conf) if conf else None) if (flags or conf) else 0.0
 
 
+EDGE_MIN_SHAPES, EDGE_OK_SHARE = 5, 0.2
+
+
+def _touches_edge(b: dict, im: ImageAsset) -> bool:
+    return b["x"] <= 1 or b["y"] <= 1 or b["x"] + b["w"] >= im.width - 1 or b["y"] + b["h"] >= im.height - 1
+
+
 def _stats(project: Project) -> dict:
     areas, counts = defaultdict(list), []
     for im in project.images:
@@ -75,7 +82,18 @@ def _stats(project: Project) -> dict:
                 n += 1
         if n:
             counts.append(n)
-    return {"median_area": {c: statistics.median(v) for c, v in areas.items() if len(v) >= MIN_SAMPLES},
+    # a class whose person-made shapes often touch the border (objects the camera frame cuts off) is not suspect for it
+    touching, made = defaultdict(int), defaultdict(int)
+    for im in project.images:
+        if im.status not in status.PERSON or not im.width:
+            continue
+        for a in im.annotations:
+            b = jobs.box_of(a.kind, a.data_obj)
+            if b and a.source == "manual":
+                made[a.class_id] += 1
+                touching[a.class_id] += _touches_edge(b, im)
+    edge_ok = {c for c, n in made.items() if n >= EDGE_MIN_SHAPES and touching[c] / n >= EDGE_OK_SHARE}
+    return {"edge_ok": edge_ok, "median_area": {c: statistics.median(v) for c, v in areas.items() if len(v) >= MIN_SAMPLES},
             "count_mean": statistics.fmean(counts) if len(counts) >= MIN_SAMPLES else None,
             "count_sd": statistics.pstdev(counts) if len(counts) >= MIN_SAMPLES else None}
 
@@ -91,7 +109,7 @@ def image_flags(im: ImageAsset, classes: dict, stats: dict, low_conf: float = LO
         x, y, w, h = b["x"], b["y"], b["w"], b["h"]
         if w < 1 or h < 1 or (im.width and (x < -2 or y < -2 or x + w > im.width + 2 or y + h > im.height + 2)):
             out.add("invalid_geometry")
-        elif im.width and (x <= 1 or y <= 1 or x + w >= im.width - 1 or y + h >= im.height - 1):
+        elif im.width and _touches_edge(b, im) and a.class_id not in stats.get("edge_ok", ()):
             out.add("edge_truncated")
         if a.source != "manual" and a.confidence < low_conf:
             out.add("low_conf")

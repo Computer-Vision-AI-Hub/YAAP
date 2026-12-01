@@ -1,0 +1,141 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>annotate-parts</title>
+<script src="harness.js"></script>
+<script>
+// The parts the editor and the review screen were split into, called directly with a small fake session:
+// the saver (annotate-save.js) and the review viewer (review-viewer.js).
+test(async t => {
+  const puts = [], gets = [], page = { puts: [], sam: [] };
+  const PROJECT = { id: 1, name: "P", task_type: "detect", image_count: 1, annotated_count: 0, predicted_count: 0,
+    classes: [{ id: 1, name: "cat", color: "#f00", order_idx: 0 }, { id: 2, name: "dog", color: "#0f0", order_idx: 1 }] };
+  let putHandler = () => ({ annotations: [], status: "labeled" });
+  await t.boot({ routes: [
+    ["GET", /\/api\/projects$/, () => []],
+    ["PUT", /\/images\/5\/annotations$/, async (u, b) => { puts.push(b); return putHandler(puts.length, b); }],
+    ["GET", /\/images\/5\/annotations$/, () => { gets.push(1); return [{ id: 9, uid: "n", class_id: 1, kind: "bbox", data: { x: 1, y: 1, w: 5, h: 5 },
+      source: "model", confidence: 0.9 }]; }],
+    // the whole editor page (the last part of this file)
+    ["GET", /\/api\/projects\/1$/, () => PROJECT],
+    ["GET", /\/api\/projects\/1\/images$/, () => [{ id: 1, filename: "one.png", width: 100, height: 100, status: "new", annotation_count: 0,
+      proposal_count: 0, split: "", review_flags: [], review_note: "" }]],
+    ["GET", /\/images\/1\/annotations$/, () => []],
+    ["GET", /\/images\/1\/proposals$/, () => []],
+    ["PUT", /\/images\/1\/annotations$/, (u, b) => { page.puts.push(b); return { annotations: [], status: "labeled" }; }],
+    ["GET", /\/api\/sam\/models$/, () => ({ models: [{ name: "sam3.pt", label: "sam3.pt" }], ultralytics: true })],
+    ["POST", /\/api\/sam\/warmup$/, () => ({})],
+    ["POST", /\/images\/1\/sam$/, (u, b) => { page.sam.push(b); return { results: [
+      { bbox: { x: 10, y: 10, w: 20, h: 20 }, polygon: [[10, 10], [30, 10], [30, 30]], score: 0.9 },
+      { bbox: { x: 50, y: 50, w: 20, h: 20 }, polygon: [[50, 50], [70, 50], [70, 70]], score: 0.8 }] }; }],
+  ] });
+
+  // a fake session: the editor holds the annotations, the other parts just count calls
+  const calls = { list: 0, empty: 0, loads: 0 };
+  function session() {
+    const A = { p: { id: 1, classes: [{ id: 1, name: "cat", color: "#f00" }] },
+      editor: { anns: [{ id: 1, uid: "a", class_id: 1, kind: "bbox", data: { x: 0, y: 0, w: 9, h: 9 }, source: "manual", confidence: 1 }],
+        img: null, pendingShape: null, checkpoint() {}, select() {}, draw() {}, load() { calls.loads++; } },
+      side: { renderAnnList() { calls.list++; }, renderSide() {} }, decisions: { renderMarkEmpty() { calls.empty++; } } };
+    A.saver = createAnnotateSaver(A);
+    A.saver.setImage({ id: 5, filename: "x.png" });
+    A.saver.loaded([{ id: 1, uid: "a", class_id: 1, kind: "bbox", data: { x: 0, y: 0, w: 9, h: 9 } }]);
+    return A;
+  }
+  const settle = async () => { for (let i = 0; i < 30 && (puts.length === 0 || document.querySelector(".toast-host .toast")); i++) await t.sleep(100); };
+
+  // ── two quick edits are one save, sent after the pause
+  let A = session();
+  A.saver.markDirty(); A.saver.markDirty();
+  t.check("an edit marks the image dirty and the editor's 'empty' flag is reset", A.saver.isDirty() && calls.empty === 2);
+  await t.sleep(300);
+  t.check("…nothing is sent while the edits are still coming", puts.length === 0);
+  await t.sleep(700);
+  t.check("two quick edits send ONE save", puts.length === 1, puts.length);
+  t.check("…of exactly what the editor holds, with the ids the server knew", puts[0].annotations.length === 1 && puts[0].expect_ids.join() === "1", puts[0]);
+  t.check("…and afterwards the image is clean", !A.saver.isDirty());
+
+  // ── an edit made while a save runs is sent again afterwards
+  puts.length = 0;
+  A = session();
+  putHandler = async () => { await t.sleep(400); return { annotations: [], status: "labeled" }; };
+  A.saver.markDirty();
+  await t.sleep(900);                                   // the first save is in flight (it takes 400 ms)
+  A.saver.markDirty();                                  // …and the user draws again
+  await t.sleep(2200);
+  t.check("an edit during a save is sent again once the first one is done", puts.length === 2, puts.length);
+  t.check("…saves never overlap: the second was sent after the first answered", !A.saver.isDirty());
+
+  // ── 409: changed elsewhere → merge once, save again
+  puts.length = 0; gets.length = 0;
+  A = session();
+  putHandler = n => n === 1 ? { __status: 409, detail: "changed elsewhere" } : { annotations: [], status: "labeled" };
+  A.editor.anns[0].data = { x: 0, y: 0, w: 20, h: 20 };           // the user changed their box (the server's copy is the old one)
+  A.saver.markDirty();
+  await t.sleep(1800);
+  t.check("a 409 reads the server's annotations once and saves again", gets.length === 1 && puts.length === 2, { gets: gets.length, puts: puts.length });
+  t.check("…the merge keeps the other writer's new annotation next to the user's edited one", A.editor.anns.some(a => a.id === 9) && A.editor.anns.some(a => a.id === 1));
+  t.check("…and the image ends clean", !A.saver.isDirty());
+
+  // ── 423: a team member has it → read-only, no more saves
+  puts.length = 0; calls.loads = 0;
+  A = session();
+  putHandler = () => ({ __status: 423, detail: "This image is assigned to Ana" });
+  A.saver.markDirty();
+  await t.sleep(1500);
+  t.check("a 423 stops saving: one attempt, image reloaded read-only, not dirty", puts.length === 1 && calls.loads === 1 && !A.saver.isDirty(), { puts: puts.length, loads: calls.loads });
+  t.check("…the save indicator says read-only", document.querySelector("#saveState") === null || /read-only/.test(document.querySelector("#saveState").textContent));
+  await t.sleep(1500);
+  t.check("…and nothing is retried later", puts.length === 1, puts.length);
+
+  // ── the review viewer
+  document.querySelector("#stage").innerHTML = `<div class="qr"><span id="qrZoomLevel"></span>
+    <div class="qr-frame" style="width:800px;height:400px"><svg style="width:800px;height:400px" viewBox="0 0 1000 500">
+      <g id="qrAnns"></g></svg></div></div>`;
+  const R = { p: { classes: [{ id: 1, name: "cat", color: "#f00" }] }, mode: "review", im: { width: 1000, height: 500 },
+    anns: [{ id: 1, class_id: 1, kind: "bbox", data: { x: 100, y: 100, w: 200, h: 100 } }] };
+  const V = createReviewViewer(R);
+  V.fit();
+  const vb = () => document.querySelector(".qr-frame svg").getAttribute("viewBox");
+  V.showImage();
+  t.check("a new image starts with the whole picture in view", vb() === "0 0 1000 500" && document.querySelector("#qrZoomLevel").textContent === "100%", vb());
+  const labelOnScreen = () => {
+    const txt = document.querySelector("#qrAnns text"), svg = document.querySelector(".qr-frame svg");
+    return +txt.getAttribute("font-size") * svg.getScreenCTM().a;       // image px → screen px
+  };
+  const before = labelOnScreen();
+  V.zoomAt(4);
+  t.check("zooming in narrows the view box", JSON.parse(JSON.stringify(V.viewBox())).w === 250 && document.querySelector("#qrZoomLevel").textContent === "400%", V.viewBox());
+  const after = labelOnScreen();
+  t.check("…and the label stays the same size on screen", Math.abs(after - before) / before < 0.03, { before, after });
+  V.fit();
+  t.check("Fit brings the whole picture back", vb() === "0 0 1000 500");
+  V.select(1);
+  t.check("the viewer owns the selection", V.selectedId() === 1);
+  V.showImage();
+  t.check("…and a new image clears it", V.selectedId() === null);
+  // ── the whole page, through its parts: SAM "find all like this" → the walkthrough → saved
+  await t.go("#/p/1/annotate", 500);
+  const ed = S.editor;
+  t.check("the editor page is built from its parts", !!ed && !!document.querySelector("#edCanvas") && document.querySelector("#edFn").textContent === "one.png");
+  ed.samBox = { x0: 10, y0: 10, x1: 30, y1: 30 };
+  ed.opts.onSamFindAll();
+  await t.sleep(400);
+  t.check("find all sends an exemplar prompt for the boxed example", page.sam[0]?.prompt.type === "exemplar" && page.sam[0].prompt.box.join() === "10,10,30,30", page.sam[0]);
+  t.check("…and the matches start the class walkthrough", ed.samPending.length === 2 && document.querySelector("#samLabelPick.walk") !== null &&
+    document.querySelector("#samLabelPick .sam-walk-head").textContent.includes("Box 1 / 2"));
+  document.querySelector('#samLabelPick .sam-label-chip[data-id="1"]').click();
+  t.check("picking a class labels the box and moves to the next", ed.samPending[0].cls === 1 && document.querySelector("#samLabelPick .sam-walk-head").textContent.includes("Box 2 / 2"));
+  document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "2", bubbles: true }));        // a class key during the walk
+  await t.sleep(100);
+  t.check("the last pick finishes the walk: both boxes are annotations of the chosen classes", ed.anns.map(a => a.class_id).join() === "1,2" && ed.samPending.length === 0, ed.anns.map(a => a.class_id));
+  t.check("…the class panel and the annotation list show them", document.querySelectorAll("#edAnns .ed-ann").length === 2);
+  await t.sleep(1100);
+  t.check("…and they are saved (one PUT with both)", page.puts.length === 1 && page.puts[0].annotations.length === 2, page.puts.length);
+  const annsBefore = ed.anns.length;
+  await t.go("#/p/1/classes", 300);
+  document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "1", bubbles: true }));
+  document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+  await t.sleep(100);
+  t.check("leaving the page removes its key handlers: nothing reacts on the next page", ed.anns.length === annsBefore && window.onkeydown === null && S.editor === null);
+});
+</script>

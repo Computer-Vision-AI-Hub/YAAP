@@ -7,13 +7,14 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import zipfile
 from pathlib import Path
 
 import yaml
 
 from ..db import Annotation, ImageAsset, LabelClass, Project, next_class_index
-from . import storage
+from . import geometry, status, storage
 
 IMG_EXT = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
 SPLITS = ("train", "val", "test")
@@ -83,7 +84,7 @@ def import_zip(db, project: Project, raw: bytes, palette: list[str], default_spl
         split = next((SPLIT_ALIASES[p] for p in parts_lower if p in SPLIT_ALIASES), default_split)
         try:
             fname, w, h = storage.save_upload(project.id, Path(n).name, zf.read(n))
-        except Exception:
+        except ValueError:              # not a readable image; a disk or permission error is not a "skip"
             skipped += 1
             continue
         im = ImageAsset(project_id=project.id, filename=fname, width=w, height=h, split=split)
@@ -93,7 +94,8 @@ def import_zip(db, project: Project, raw: bytes, palette: list[str], default_spl
             cname = Path(n).parent.name
             cls = _get_or_create_class(db, project, by_name, cname, palette)
             db.add(Annotation(image_id=im.id, class_id=cls.id, kind="classification", data="{}"))
-            im.status = "labeled"
+            db.flush(); db.expire(im, ["annotations"])
+            status.set_status(im, status.LABELED, "human")
         else:
             lbl = _label_for(n, label_files, labels_by_stem)
             n_anns = 0
@@ -112,11 +114,12 @@ def import_zip(db, project: Project, raw: bytes, palette: list[str], default_spl
                     except ValueError as e:
                         bad_lines.append(f"{lbl}:{ln}: {e}")
                         continue
-                    cname = class_names[ci] if class_names and ci < len(class_names) else f"class{ci}"
-                    cls = _get_or_create_class(db, project, by_name, cname, palette)
                     # Boxes and polygons are converted to whichever one the
                     # project's task uses (e.g. a segmentation export into a
                     # detect project keeps each polygon's bounding box).
+                    if not all(math.isfinite(v) for v in vals):       # "nan" / "inf" parse as floats
+                        bad_lines.append(f"{lbl}:{ln}: not a finite number")
+                        continue
                     if len(vals) == 4:
                         cx, cy, bw, bh = vals
                         x1, y1, x2, y2 = (cx - bw / 2) * w, (cy - bh / 2) * h, (cx + bw / 2) * w, (cy + bh / 2) * h
@@ -124,17 +127,23 @@ def import_zip(db, project: Project, raw: bytes, palette: list[str], default_spl
                     elif len(vals) >= 6 and len(vals) % 2 == 0:
                         pts = [[vals[i] * w, vals[i + 1] * h] for i in range(0, len(vals), 2)]
                     else:
+                        bad_lines.append(f"{lbl}:{ln}: expected 4 values (a box) or an even number of 6 or more (an outline)")
                         continue
-                    if task == "detect":
-                        xs, ys = [p[0] for p in pts], [p[1] for p in pts]
-                        data = {"x": min(xs), "y": min(ys), "w": max(xs) - min(xs), "h": max(ys) - min(ys)}
-                        kind = "bbox"
-                    else:
-                        data = {"points": pts}
-                        kind = "polygon"
+                    # the project's kind, inside the image, with an area, not crossing itself — else skipped and reported
+                    try:
+                        if len(vals) == 4:
+                            kind, data = geometry.normalize("bbox", {"x": min(x1, x2), "y": min(y1, y2), "w": abs(x2 - x1), "h": abs(y2 - y1)}, w, h, task)
+                        else:
+                            kind, data = geometry.normalize("polygon", {"points": pts}, w, h, task)
+                    except geometry.GeometryError as e:
+                        bad_lines.append(f"{lbl}:{ln}: {e}")
+                        continue
+                    cname = class_names[ci] if class_names and ci < len(class_names) else f"class{ci}"
+                    cls = _get_or_create_class(db, project, by_name, cname, palette)
                     db.add(Annotation(image_id=im.id, class_id=cls.id, kind=kind, data=json.dumps(data)))
                     n_anns += 1
-            im.status = "labeled" if n_anns else "new"
+            db.flush(); db.expire(im, ["annotations"])
+            status.set_status(im, status.LABELED if n_anns else status.NEW, "human")
         created += 1
         db.commit()
 
@@ -190,7 +199,7 @@ def merge_project(db, target: Project, source: Project, palette: list[str], defa
             continue
         try:
             fname, w, h = storage.save_upload(target.id, im.filename, src_path.read_bytes())
-        except Exception:
+        except ValueError:
             skipped += 1
             continue
         new_im = ImageAsset(project_id=target.id, filename=fname, width=w, height=h,

@@ -1,0 +1,112 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>team</title>
+<script src="harness.js"></script>
+<script>
+// Team mode, main's pages: the Team rail group only with YAAP_TEAM=1, members and keys, Distribute with a preview.
+test(async t => {
+  const q = s => document.querySelector(s), qa = s => [...document.querySelectorAll(s)];
+  const PROJECT = { id: 1, name: "Boards", task_type: "detect", image_count: 10, annotated_count: 0, predicted_count: 0,
+    classes: [{ id: 1, name: "cat", color: "#f00", order_idx: 0 }] };
+  const soon = new Date(Date.now() + 3 * 864e5).toISOString().slice(0, 19);
+  const MEMBERS = [{ id: 1, name: "Ana", color: "#64D2FF", key_hint: "QW3R", status: "active", expires_at: soon, last_seen_at: null, online: false }];
+  const sent = { add: [], preview: [], dist: [], revoke: [], reclaim: [] };
+  let board = { members: [], open: 0 };
+  let hosting = false;
+  const hostCalls = [], patches = [], approveAll = [];
+  const QUEUE = [1, 2, 3].map(id => ({ id, filename: `${id}.png`, width: 100, height: 100, status: "ready", annotation_count: 1, proposal_count: 0,
+    review_flags: [], review_note: "", ...(id < 3 ? { assigned: { member: "Ana", color: "#64D2FF", state: "submitted" } } : {}) }));
+  await t.boot({ routes: [
+    ["GET", /\/api\/team\/status$/, () => ({ enabled: true, hosting, addrs: ["192.168.1.20"], port: 8812, fingerprint: hosting ? "AA:BB" : "", members: MEMBERS.length })],
+    ["POST", /\/api\/team\/hosting$/, (u, b) => { hostCalls.push(b); hosting = b.on; return { enabled: true, hosting }; }],
+    ["GET", /\/projects\/1\/images$/, () => QUEUE.map(x => ({ ...x }))],
+    ["GET", /\/images\/\d+\/annotations$/, () => [{ id: 1, uid: "u", class_id: 1, kind: "bbox", data: { x: 1, y: 1, w: 9, h: 9 }, source: "manual", confidence: 1 }]],
+    ["PATCH", /\/images\/\d+$/, (u, b) => { patches.push(b); return { status: b.status }; }],
+    ["POST", /\/team\/approve-all$/, (u, b) => { approveAll.push(b); return { approved: 2 }; }],
+    ["GET", /\/quality\/coverage$/, () => ({ stage: "review", who: "person", next_step: "Review.", classes: [], images: {}, needs_your_labels: [] })],
+    ["GET", /\/activity/, () => ({ events: [], next_before_id: null })],
+    ["GET", /\/api\/projects$/, () => []],
+    ["GET", /\/api\/projects\/1$/, () => PROJECT],
+    ["GET", /\/api\/team\/members$/, () => MEMBERS.map(m => ({ ...m }))],
+    ["GET", /\/api\/team\/events$/, () => [{ id: 1, kind: "member.added", message: "Ana added — key valid for 7 day(s)", created_at: soon }]],
+    ["POST", /\/api\/team\/members$/, (u, b) => { sent.add.push(b); const m = { id: 2, name: b.name, color: "#BF7AF0", key_hint: "ZZZZ",
+      status: "active", expires_at: soon, last_seen_at: null, online: false }; MEMBERS.push(m); return { ...m, key: "YAAP-AAAA-BBBB-CCCC-DDDD-ZZZZ" }; }],
+    ["DELETE", /\/api\/team\/members\/1$/, () => { sent.revoke.push(1); MEMBERS[0].status = "revoked"; return { ...MEMBERS[0], reclaimed: 3 }; }],
+    ["GET", /\/quality\/health$/, () => ({ images: 10, by_status: { new: 6, auto: 4 }, classes: [], warnings: [] })],
+    ["GET", /\/team\/progress$/, () => board],
+    ["POST", /\/team\/distribute\/preview$/, (u, b) => { sent.preview.push(b); return { total: 6, main: 2, already_assigned: 1,
+      members: b.members.map((m, i) => ({ id: m.id, name: i ? "Bo" : "Ana", color: "#64D2FF", count: 2 })) }; }],
+    ["POST", /\/team\/distribute$/, (u, b) => { sent.dist.push(b); board = { open: 4, members: [{ ...MEMBERS[0], assigned: 2, rejected: 0,
+      submitted: 0, approved: 0 }] }; return { total: 6, main: 2, batch: 1, members: [{ id: 1, name: "Ana", count: 2 }, { id: 2, name: "Bo", count: 2 }] }; }],
+    ["POST", /\/team\/reclaim$/, (u, b) => { sent.reclaim.push(b); return { reclaimed: 2 }; }],
+  ] });
+
+  await t.go("#/p/1/team", 300);
+  t.check("with team mode on, the rail shows a Team item", !q('.rail-btn[data-view="team"]').hidden);
+  t.check("…and it is lit on the Team page", q('.rail-btn[data-view="team"]').classList.contains("active"));
+  t.check("members are listed with the key's last characters and days left", q(".team-row").textContent.includes("Ana") &&
+    q(".team-row").textContent.includes("…QW3R") && /3 days left/.test(q(".team-row").textContent), q(".team-row").textContent);
+  t.check("the team log is shown", document.body.textContent.includes("Ana added — key valid"));
+
+  q("#tmName").value = "Bo"; q("#tmDays").value = "3";
+  q("#tmAdd").click(); await t.sleep(300);
+  t.check("Add member sends the name and the days", sent.add[0]?.name === "Bo" && sent.add[0].days === 3, sent.add[0]);
+  t.check("the key is shown once, with a Copy button", q("#tmKeyText")?.textContent === "YAAP-AAAA-BBBB-CCCC-DDDD-ZZZZ" && !!q("#tmCopy"));
+  await t.go("#/p/1/overview", 100); await t.go("#/p/1/team", 300);
+  t.check("…and is gone after leaving the page", q("#tmKey").hidden && !document.body.textContent.includes("YAAP-AAAA"));
+
+  window.confirm = () => true;
+  q('[data-revoke="1"]').click(); await t.sleep(300);
+  t.check("Revoke asks, then revokes", sent.revoke.length === 1 && q(".team-st.revoked") !== null);
+  MEMBERS[0].status = "active";
+
+  await t.go("#/p/1/distribute", 300);
+  t.check("Distribute lights up Team and links back to Members", q('.rail-btn[data-view="team"]').classList.contains("active") &&
+    q('.group-tabs a[href="#/p/1/team"]') !== null);
+  t.check("only New is ticked to start, with the counts", qa("#dsStates input:checked").map(c => c.value).join() === "new" &&
+    q("#dsStates").textContent.includes("6"));
+  t.check("Distribute is off until a preview was shown", q("#dsGo").disabled);
+  q('#dsStates input[value="auto"]').click(); q('[data-share="1"]').value = "2"; q("#dsMain").value = "1";
+  q("#dsPreview").click(); await t.sleep(200);
+  const pv = sent.preview[0];
+  t.check("Preview sends states, shares, own share and a seed", pv?.states.join() === "new,auto" && pv.members[0].share === 2 &&
+    pv.main_share === 1 && pv.seed > 0 && pv.strategy === "random", pv);
+  t.check("…and shows who gets how many", q("#dsOut").textContent.includes("you keep 2") && q("#dsOut").textContent.includes("already with a member") &&
+    !q("#dsGo").disabled, q("#dsOut").textContent);
+  q("#dsMain").value = "0"; q("#dsMain").dispatchEvent(new Event("change"));
+  t.check("changing anything asks for a new preview", q("#dsGo").disabled);
+  q("#dsPreview").click(); await t.sleep(200);
+  q("#dsGo").click(); await t.sleep(300);
+  t.check("Distribute sends exactly what was previewed", JSON.stringify(sent.dist[0]) === JSON.stringify(sent.preview[1]), sent.dist[0]);
+  t.check("the board shows what is with each member", q('[data-reclaim="1"]') !== null && document.body.textContent.includes("2 working"));
+  q('[data-reclaim="1"]').click(); await t.sleep(200);
+  t.check("Take back sends the member", sent.reclaim[0]?.member_id === 1, sent.reclaim[0]);
+  // ── hosting switch
+  await t.go("#/p/1/overview", 100); await t.go("#/p/1/team", 300);
+  t.check("hosting is off to start, with a red Start button and the address members open", q("#tmHostBtn").textContent === "Start hosting" &&
+    q("#tmHostBtn").classList.contains("danger") && q("#tmHost").textContent.includes("https://192.168.1.20:8812"));
+  q("#tmAddrs").value = "192.168.1.20, 10.0.0.5";
+  q("#tmHostBtn").click(); await t.sleep(300);
+  t.check("Start hosting asks, then sends on + the addresses", hostCalls[0]?.on === true && hostCalls[0].addrs.join() === "192.168.1.20,10.0.0.5", hostCalls[0]);
+  t.check("while hosting, the card is red and offers Stop", q("#tmHost").classList.contains("tab-red-card") && q("#tmHostBtn").textContent === "Stop hosting" &&
+    q("#tmHost").textContent.includes("AA:BB"));
+
+  // ── Overview's team table and the Review queue per member
+  board = { open: 3, members: [{ ...MEMBERS[0], assigned: 1, rejected: 0, submitted: 2, approved: 4, sent_back: 1, reject_rate: 0.25 }] };
+  await t.go("#/p/1/overview", 400);
+  const row = q("#ovTeam tr:nth-child(2)");
+  t.check("Overview shows the team table", row?.textContent.includes("Ana") && row.textContent.includes("(25%)"), row?.textContent);
+  row.querySelector("[data-review-member]").click(); await t.sleep(500);
+  t.check("a member's To review count opens Review on their images", location.hash === "#/p/1/review" &&
+    q('#qrMembers .primary').dataset.member === "Ana" && q(".qr-bar .sub").textContent.includes("1 of 2"), q(".qr-bar .sub")?.textContent);
+  t.check("the image shows who annotated it", q("#qrBy")?.textContent.includes("Ana"));
+  window.prompt = () => "box too small";
+  q("#qrReject").click(); await t.sleep(300);
+  t.check("rejecting a member's image asks what to fix and sends the note", patches[0]?.status === "fix" && patches[0].review_note === "box too small", patches[0]);
+  window.prompt = () => null;
+  q("#qrReject").click(); await t.sleep(200);
+  t.check("cancelling the note rejects nothing", patches.length === 1);
+  q("#qrApproveAll").click(); await t.sleep(300);
+  t.check("Approve all from Ana asks, then approves that member only", approveAll[0]?.member_id === 1, approveAll[0]);
+});
+</script>

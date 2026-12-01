@@ -199,7 +199,7 @@ test(async t => {
     document.querySelector("#stage h1")?.textContent);
 
   // ── annotator-23: the empty annotator goes back to the project Home
-  S.annotateScope = "fix"; await t.go("#/p/1/classes", 50); await t.go("#/p/1/annotate", 250);
+  await t.go("#/p/1/classes", 50); setHandoff("annotate", { scope: "fix" }); await t.go("#/p/1/annotate", 250);
   const back = [...document.querySelectorAll("#stage button")].find(b => /Return to Overview/.test(b.textContent));
   back?.click(); await t.sleep(100);
   t.check("Return to Overview → project Overview", location.hash === "#/p/1/overview", location.hash);

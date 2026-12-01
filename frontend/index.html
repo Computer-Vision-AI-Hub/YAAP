@@ -44,6 +44,8 @@
     <button class="rail-btn" data-view="generate" title="Dataset: generate versions, download and export"><span class="rb-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7l8-4 8 4-8 4zM4 12l8 4 8-4M4 17l8 4 8-4"/></svg></span>Dataset</button>
     <button class="rail-btn" data-view="train" title="Train a model, then test it"><span class="rb-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5l11 7-11 7z"/></svg></span>Train</button>
     <button class="rail-btn" data-view="activity" title="Jobs and activity — what models, agents and people did"><span class="rb-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg></span>Activity</button>
+    <div class="rail-group team-only" hidden>Team</div>
+    <button class="rail-btn team-only" data-view="team" title="Members who annotate on this computer, and handing images to them" hidden><span class="rb-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 11a3.5 3.5 0 100-7 3.5 3.5 0 000 7zM2.5 20a6.5 6.5 0 0113 0M16 4.5a3.5 3.5 0 010 6.5M18 14a6.5 6.5 0 013.5 6"/></svg></span>Team</button>
   </nav>
   <main class="stage" id="stage"><!-- views render here --></main>
 </div>
@@ -61,6 +63,29 @@
 
 <script src="/static/js/api.js"></script>
 <script src="/static/js/editor.js"></script>
+<!-- app.js last: it starts the app on DOMContentLoaded; every file before it only defines functions -->
+<script src="/static/js/shared/paging.js"></script>
+<script src="/static/js/shared/shapes.js"></script>
+<script src="/static/js/views/overview.js"></script>
+<script src="/static/js/views/images.js"></script>
+<script src="/static/js/views/review.js"></script>
+<script src="/static/js/views/review-viewer.js"></script>
+<script src="/static/js/views/review-decide.js"></script>
+<script src="/static/js/views/classes.js"></script>
+<script src="/static/js/views/activity.js"></script>
+<script src="/static/js/views/annotate.js"></script>
+<script src="/static/js/views/annotate-save.js"></script>
+<script src="/static/js/views/annotate-side.js"></script>
+<script src="/static/js/views/annotate-decisions.js"></script>
+<script src="/static/js/views/annotate-walk.js"></script>
+<script src="/static/js/views/annotate-sam.js"></script>
+<script src="/static/js/views/annotate-nav.js"></script>
+<script src="/static/js/views/autolabel.js"></script>
+<script src="/static/js/views/generate.js"></script>
+<script src="/static/js/views/versions.js"></script>
+<script src="/static/js/views/train.js"></script>
+<script src="/static/js/views/testmodel.js"></script>
+<script src="/static/js/team.js"></script>
 <script src="/static/js/app.js"></script>
 </body>
 </html>

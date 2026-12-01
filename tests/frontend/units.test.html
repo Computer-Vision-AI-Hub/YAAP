@@ -1,0 +1,77 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>units</title>
+<script src="harness.js"></script>
+<script>
+// The small pure functions, called directly: when one of these breaks, the failure names the function,
+// not a page. (Paging, box geometry, the status filter, hand-offs, HTML escaping.)
+test(async t => {
+  await t.boot({ routes: [["GET", /\/api\/projects$/, () => []]] });
+  const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const near = (a, b, tol = 0.02) => Math.abs(a - b) <= tol;
+
+  // ── paging (shared/paging.js): 50 per page
+  t.check("pageCount: an empty list still has one page", pageCount(0) === 1);
+  t.check("pageCount: 50 fit on one page, 51 need two", pageCount(50) === 1 && pageCount(51) === 2);
+  t.check("pageCount: 12 000 images are 240 pages", pageCount(12000) === 240);
+  const list = Array.from({ length: 120 }, (_, i) => i);
+  t.check("pageSlice: the first page is 0–49", pageSlice(list, 0).length === 50 && pageSlice(list, 0)[0] === 0 && pageSlice(list, 0)[49] === 49);
+  t.check("pageSlice: the last page holds what is left", eq(pageSlice(list, 2), list.slice(100)) && pageSlice(list, 2).length === 20);
+  t.check("pageSlice: a page past the end is empty, an empty list gives []", pageSlice(list, 3).length === 0 && pageSlice([], 0).length === 0);
+  t.check("pagerHtml: nothing for an empty list", pagerHtml(0, 0) === "");
+  t.check("pagerHtml: one page shows only the count (singular and plural)", pagerHtml(1, 0).includes("1 image<") && pagerHtml(7, 0).includes("7 images") && !pagerHtml(7, 0).includes("data-pg"));
+  const mid = pagerHtml(120, 1);
+  t.check("pagerHtml: a middle page shows its range and enables all four buttons", mid.includes("51–100 of 120") && !mid.includes("disabled"), mid);
+  const first = pagerHtml(120, 0), last = pagerHtml(120, 2);
+  t.check("pagerHtml: the first page disables « and ‹, the last disables › and »",
+    (first.match(/disabled/g) || []).length === 2 && first.indexOf("disabled") < first.indexOf('data-pg="next"') &&
+    (last.match(/disabled/g) || []).length === 2 && last.includes("101–120 of 120"));
+
+  // ── box geometry (shared/shapes.js)
+  t.check("annBox: a bbox is its own data", eq(annBox({ kind: "bbox", data: { x: 1, y: 2, w: 3, h: 4 } }), { x: 1, y: 2, w: 3, h: 4 }));
+  t.check("annBox: a polygon is its bounding rectangle",
+    eq(annBox({ kind: "polygon", data: { points: [[10, 20], [30, 25], [20, 60]] } }), { x: 10, y: 20, w: 20, h: 40 }));
+  t.check("annBox: a polygon without points, or a classification tag, has no box",
+    annBox({ kind: "polygon", data: { points: [] } }) === null && annBox({ kind: "polygon", data: {} }) === null &&
+    annBox({ kind: "classification", data: {} }) === null);
+  const A = { x: 0, y: 0, w: 100, h: 100 };
+  t.check("boxIou: a box with itself is 1", boxIou(A, A) === 1);
+  t.check("boxIou: boxes that do not touch are 0, and touching edges are 0", boxIou(A, { x: 200, y: 0, w: 10, h: 10 }) === 0 && boxIou(A, { x: 100, y: 0, w: 50, h: 50 }) === 0);
+  t.check("boxIou: half overlapping is 1/3 (50 of 150)", near(boxIou(A, { x: 50, y: 0, w: 100, h: 100 }), 1 / 3, 1e-9));
+  t.check("boxIou: a box inside another is the ratio of the areas", near(boxIou(A, { x: 0, y: 0, w: 50, h: 50 }), 0.25, 1e-9));
+  t.check("boxIou: two empty boxes are 0, not NaN", boxIou({ x: 0, y: 0, w: 0, h: 0 }, { x: 0, y: 0, w: 0, h: 0 }) === 0);
+  const sq = [[0, 0], [100, 0], [100, 100], [0, 100]];
+  t.check("polyIou: an outline with itself is 1", near(polyIou(sq, sq), 1));
+  t.check("polyIou: two triangles that split a square do not overlap (their boxes would)", near(polyIou([[0, 0], [100, 0], [0, 100]], [[100, 0], [100, 100], [0, 100]]), 0, 0.03));
+  t.check("polyIou: a square and its right half overlap by one half", near(polyIou(sq, [[0, 0], [50, 0], [50, 100], [0, 100]]), 0.5, 0.03));
+  t.check("polyIou: far apart outlines are 0", polyIou(sq, sq.map(([x, y]) => [x + 500, y + 500])) === 0);
+
+  // ── the status filter (views/images.js)
+  const im = status => ({ status, proposal_count: 0 });
+  t.check("qcMatch: 'To review' is auto + labeled + ready",
+    ["auto", "labeled", "ready"].every(s => qcMatch(im(s), "reviewable")) && ["new", "fix", "approved"].every(s => !qcMatch(im(s), "reviewable")));
+  t.check("qcMatch: a status filter matches that status only", qcMatch(im("fix"), "fix") && !qcMatch(im("approved"), "fix") && !qcMatch(im("new"), "auto"));
+  t.check("qcMatch: 'proposals' goes by the outline count, not the status", qcMatch({ status: "new", proposal_count: 3 }, "proposals") && !qcMatch({ status: "labeled", proposal_count: 0 }, "proposals"));
+  t.check("qcMatch: an unknown filter matches nothing", !qcMatch(im("new"), "bogus"));
+  t.check("every chip's filter exists as a status or 'reviewable'", QC_FILTERS.every(([k]) => k === "reviewable" || ["new", "auto", "labeled", "ready", "fix", "approved"].includes(k)));
+
+  // ── hand-offs (app.js)
+  t.check("handoffKey: the review screen and the Review item share a key", handoffKey("quickreview") === "review" && handoffKey("review") === "review" && handoffKey("annotate") === "annotate");
+  S.handoff = null;
+  setHandoff("annotate", { imageId: 7, scope: "fix" });
+  t.check("takeHandoff: the page it is for gets the hints, and only once", takeHandoff("annotate").imageId === 7 && eq(takeHandoff("annotate"), {}));
+  setHandoff("annotate", { imageId: 7 });
+  t.check("takeHandoff: another page gets nothing — and a hand-off it didn't take is dropped, not kept for later", eq(takeHandoff("review"), {}) && S.handoff === null);
+  setHandoff("quickreview", { mode: "approved", member: "Ana" });
+  t.check("takeHandoff: 'review' receives what was set for 'quickreview'", takeHandoff("review").member === "Ana");
+  t.check("takeHandoff: with nothing set, an empty object (callers read fields without checking)", eq(takeHandoff("annotate"), {}));
+
+  // ── shapeWord (shared/shapes.js): what a shape is called in this project
+  t.check("shapeWord: a box in a detect project, an outline in a segment project", shapeWord("detect") === "box" && shapeWord("segment") === "outline");
+
+  // ── esc (app.js)
+  t.check("esc: the five HTML characters", esc(`<a href="x" title='y'>&</a>`) === "&lt;a href=&quot;x&quot; title=&#39;y&#39;&gt;&amp;&lt;/a&gt;");
+  t.check("esc: null, undefined and numbers become text", esc(null) === "" && esc(undefined) === "" && esc(0) === "0" && esc(12.5) === "12.5");
+  t.check("esc: text without special characters is unchanged, and an ampersand is escaped once", esc("plain text") === "plain text" && esc("a&b") === "a&amp;b");
+});
+</script>

@@ -7,9 +7,10 @@ yet and over rejected ones. Its output lands as model predictions (status
 auto, i.e. in Review); accepting them there makes them training data for
 the next round, rejecting them hands them to the round after that.
 
-Both phases run in the train_worker subprocess: training is an ordinary TrainJob
-(log, Stop and the registered weights show on the Train page too), and the
-labeling pass writes an AutolabelJob so the Auto-label page can show its log.
+Both phases run in the train_worker subprocess. The round is one row in the job list (a BootstrapRun, with
+`phase` training → labeling while it runs); its two steps are rows of their own with parent_id = the round:
+training is an ordinary TrainJob (log, Stop and the registered weights show on the Train page too), and the
+labeling pass an AutolabelJob, so the Auto-label page can show its log.
 """
 from __future__ import annotations
 
@@ -21,12 +22,14 @@ from pathlib import Path
 import yaml
 from sqlalchemy import update
 
-from ..config import PRETRAINED_MODELS, RUNS_DIR
-from ..db import Annotation, AutolabelJob, BootstrapRun, ImageAsset, Job, Project, TrainJob
-from . import annotations, checks, exporter, inference, jobs, prompts, rules, storage, trainer
+from ..config import PRETRAINED_MODELS
+from ..db import Annotation, AutolabelJob, BootstrapRun, ImageAsset, Project, TrainJob
+from ..log import log
+from . import annotations, checks, exporter, inference, jobs, prompts, status, storage, trainer
 
-ACTIVE = ("training", "labeling")
-TRAIN_STATUSES = ("labeled", "approved")    # a human has checked these
+MIN_HOLDOUT_OBJECTS = 5        # a class scored on fewer held-out objects than this is added, but marked unverified
+ACTIVE = jobs.ACTIVE          # a round runs (phase: training | labeling) until it is done, failed or cancelled
+TRAIN_STATUSES = status.PERSON    # a human has checked these
 MIN_LABELED = 5
 RECOMMENDED = 10        # ~0.74 box F1 on a 5-class test set (spike, 2026-10)
 FEW_EXAMPLES = 5        # a class with fewer labeled objects than this gets mixed up with others
@@ -36,8 +39,8 @@ FEW_EXAMPLES_CLS = 20
 DEFAULT_IMGSZ = {"detect": 640, "segment": 640, "classify": 224}   # 224 = ultralytics' classification size
 DEFAULT_MODEL = {"detect": "yolo11n.pt", "segment": "yolo11n-seg.pt", "classify": "yolo11n-cls.pt"}
 LAUNCH_GRACE = 600      # s a round may sit between "created" and "worker started"
-FILL_STATUSES = ("new", "auto", "ready", "fix")   # fill_missing never touches
-HUMAN_STATUSES = ("labeled", "approved")      # …a person's images: it trains on them, nothing else
+FILL_STATUSES = status.FILLABLE   # fill_missing never touches
+HUMAN_STATUSES = status.PERSON      # …a person's images: it trains on them, nothing else
 HOLDOUT_MIN = 10        # fewer labeled images and a held-out score would cost more labels than it tells
 HOLDOUT_SHARE = 0.2
 
@@ -54,11 +57,18 @@ def _now():
     return dt.datetime.utcnow()
 
 
-def auto_epochs(n_images: int) -> int:
-    """Few images need more passes: up to 15 images → 300 epochs, 30 → 150, 90 or more → 50.
-    (On VisDrone, 15 images at imgsz 1280: 100 epochs gave box F1 .38, 300 gave .51 — the old
-    150-epoch cap left small-object models badly under-trained.)"""
-    return max(50, min(300, 4500 // max(n_images, 1)))
+STEP_BUDGET = 1000        # optimizer steps a round aims for
+
+
+def auto_epochs(n_images: int, imgsz: int = 640) -> int:
+    """About STEP_BUDGET optimizer steps, whatever the number of images: a step is one batch, so more images mean more
+    steps per epoch and fewer epochs are needed (12 images → 300 epochs, 40 → 200, 80 → 200, 200 → 77, never below 50 or above 300).
+    The old rule (4500 / images) gave 80 images only 56 epochs — fewer steps than 20 images got — and the second round
+    of a Dart test came out worse than the first. (On VisDrone, 15 images at imgsz 1280: 100 epochs gave box F1 .38,
+    300 gave .51, so few images keep the 300.)"""
+    n = max(n_images, 1)
+    steps_per_epoch = max(1, -(-n // auto_batch(n, imgsz)))        # ceil
+    return max(50, min(300, round(STEP_BUDGET / steps_per_epoch)))
 
 
 def auto_batch(n_images: int, imgsz: int) -> int:
@@ -109,8 +119,10 @@ def _prompts_of(c) -> list:
 
 
 def default_fill_classes(project: Project) -> list[int]:
-    """The classes with no saved SAM 3 prompts — the ones text prompts could not find."""
-    return [c.id for c in project.classes if not _prompts_of(c)]
+    """The classes with no saved SAM 3 prompts — the ones text prompts could not find. When every class has
+    prompts, every class: the model then adds the objects SAM 3 missed, for the classes it scores well on
+    (held-out F1 ≥ min_f1), next to SAM's — duplicates of what is there are skipped."""
+    return [c.id for c in project.classes if not _prompts_of(c)] or [c.id for c in project.classes]
 
 
 def pick_holdout(images: list[ImageAsset]) -> list[ImageAsset]:
@@ -182,10 +194,11 @@ def summary(db, project: Project) -> dict:
             .order_by(BootstrapRun.id.desc()).all())
     if runs:
         refresh(db, runs[0])
-    last_done = next((r for r in runs if r.status == "done"), None)
+    last_done = next((r for r in runs if r.status in jobs.FINISHED_OK), None)
     return {
         "task": project.task_type,
         "models": PRETRAINED_MODELS.get(project.task_type, []),
+        "downloaded": [m for m in PRETRAINED_MODELS.get(project.task_type, []) if inference.alias_present(m)],
         "default_model": DEFAULT_MODEL.get(project.task_type, ""),
         "labeled": labeled, "background": len(train) - labeled,
         # e.g. 10 Shapes images with only 4 circles: the model finds every shape, but calls many circles hexagons
@@ -199,7 +212,7 @@ def summary(db, project: Project) -> dict:
         "other_unreviewed": by_status("auto", lambda i: model_only(i, True) and c(i)[2] > 0),
         "other_rejected": by_status("fix", lambda i: model_only(i, True) and c(i)[2] > 0),
         "min_labeled": MIN_LABELED, "recommended": RECOMMENDED,
-        "auto_epochs": auto_epochs(len(train)),
+        "auto_epochs": auto_epochs(len(train), DEFAULT_IMGSZ.get(project.task_type, 640)),
         "next_round": _next_round(db, project.id),
         "new_since_last": labeled - last_done.train_images if last_done else None,
         "last_run": runs[0] if runs else None,
@@ -207,7 +220,8 @@ def summary(db, project: Project) -> dict:
 
 
 def _next_round(db, pid: int) -> int:
-    return db.query(BootstrapRun).filter_by(project_id=pid, status="done").count() + 1
+    return db.query(BootstrapRun).filter(BootstrapRun.project_id == pid,
+                                         BootstrapRun.status.in_(jobs.FINISHED_OK)).count() + 1
 
 
 def to_review(db, run: BootstrapRun) -> int:
@@ -225,12 +239,73 @@ def start(db, project: Project, req, *, actor: str = "human", agent: str = "",
     """Validate, build the training set and launch the worker. Returns the new run."""
     task = project.task_type
     classes = list(project.classes)
+    train, labeled, targets, fill_ids, holdout_ids, arch = _plan_round(db, project, req)
+    fill = req.mode == "fill_missing"
+    imgsz = req.imgsz or DEFAULT_IMGSZ.get(task, 640)
+    epochs = req.epochs or auto_epochs(len(train), imgsz)
+    rnd = _next_round(db, project.id)
+    inference.announce_download(db, project.id, arch)     # offline + not on disk: say so before the worker fails
+    cfg = req.model_dump()
+    # the model's class names → class ids, as of now: a class renamed mid-round still maps
+    cfg["class_map"] = {**{class_folder(c.name): c.id for c in classes}, **{c.name: c.id for c in classes}}
+    cfg["fill_classes"], cfg["holdout_ids"] = fill_ids, holdout_ids
+    run = jobs.open_job(db, project.id, "bootstrap", total=len(targets),
+                        params={"round": rnd, "model_arch": arch, "epochs": epochs,
+                                "train_images": len(labeled), "mode": req.mode,
+                                **({"fill_classes": fill_ids, "holdout_images": len(holdout_ids)} if fill else {})},
+                        actor=actor, agent=agent, request_key=request_key, cls=BootstrapRun,
+                        round=rnd, phase="training", config=json.dumps(cfg), model_arch=arch, epochs=epochs,
+                        train_images=len(labeled), target_images=len(targets), message="Preparing the training set…")
+    job = TrainJob(project_id=project.id, version_id=0, model_arch=arch, status="queued",   # no version: own set
+                   parent_id=run.id, total=1, actor=actor, agent=agent)
+    db.add(job)
+    db.flush()
+    job.run_key = trainer.run_key(job)
+    run.train_job_id = job.id
+    job.params = json.dumps({"bootstrap_run": run.id, "bootstrap_round": rnd})
+    db.commit()                          # job stays "queued" with no pid until launched — see refresh()
+    try:
+        data = build_dataset(project, train, _dataset_dir(job))
+    except Exception as e:
+        _end(db, run, "failed", error=f"Could not build the training set: {e}")
+        db.delete(job)
+        db.commit()
+        raise BootstrapError(run.error) from e
+    job.params = json.dumps({
+        "data": str(data), "epochs": epochs, "imgsz": imgsz,
+        "batch": auto_batch(len(train), imgsz), "patience": 0, "device": req.device,
+        "task": task, "is_rtdetr": False,
+        "extra": {"val": False},    # tiny sets: no held-out split, so per-epoch validation is wasted time
+        "bootstrap_run": run.id, "bootstrap_round": rnd,
+        "weight_name": f"Bootstrap r{rnd}{' fill' if fill else ''} · {Path(arch).stem} · {len(labeled)} imgs",
+    })
+    run.message = f"Starting training on {len(labeled)} labeled image(s)…"
+    db.commit()
+    _release_gpu()
+    try:
+        trainer.launch(db, job)
+    except Exception as e:
+        _end(db, run, "failed", error=f"Could not start the worker: {e}")
+        db.commit()
+        raise BootstrapError(run.error) from e
+    return run
+
+
+
+def _plan_round(db, project: Project, req):
+    """Check a round can start and decide what it trains on and what it labels — writes nothing.
+    → (training images, the labeled ones among them, target images, classes to fill, held-out image ids, model)."""
+    task = project.task_type
+    classes = list(project.classes)
     if not classes:
         raise BootstrapError("Add your classes and label a few images first.")
     for r in db.query(BootstrapRun).filter(BootstrapRun.project_id == project.id,
                                            BootstrapRun.status.in_(ACTIVE)).all():
         if refresh(db, r).status in ACTIVE:
             raise BootstrapBusy(f"Bootstrap round {r.round} is still running.")
+    busy = jobs.busy_with(db, project.id)
+    if busy:
+        raise BootstrapBusy(busy)
     arch = req.model_arch or DEFAULT_MODEL.get(task, "")
     if arch not in PRETRAINED_MODELS.get(task, []):
         raise BootstrapError(f"'{arch}' is not a {task} model — pick one from the list.")
@@ -244,10 +319,11 @@ def start(db, project: Project, req, *, actor: str = "human", agent: str = "",
             raise BootstrapError("Filling in missing classes works for boxes and outlines, not classification.")
         train = human_images(project)
         known = {c.id for c in classes}
-        fill_ids = [c for c in (req.fill_classes or default_fill_classes(project)) if c in known]
+        default = [c.id for c in classes] if getattr(req, "pick_route", False) else default_fill_classes(project)
+        fill_ids = [c for c in (req.fill_classes or default) if c in known]
         if not fill_ids:
-            raise BootstrapError("No class to fill in: every class already has saved text prompts — pass "
-                                 "fill_classes to choose which classes the model should add.")
+            raise BootstrapError("No class to fill in: none of the chosen classes is in this project — choose "
+                                 "existing classes (fill_classes; fill_class_ids for agents) or leave it empty.")
         if req.holdout and len(train) >= HOLDOUT_MIN:
             held = {im.id for im in pick_holdout(train)}
             holdout_ids = sorted(held)
@@ -272,67 +348,46 @@ def start(db, project: Project, req, *, actor: str = "human", agent: str = "",
             raise BootstrapError("Every image is already labeled or reviewed — nothing left to label. "
                                  "To add classes to images that already have labels, use mode=fill_missing.")
 
-    epochs = req.epochs or auto_epochs(len(train))
-    imgsz = req.imgsz or DEFAULT_IMGSZ.get(task, 640)
-    rnd = _next_round(db, project.id)
-    cfg = req.model_dump()
-    # the model's class names → class ids, as of now: a class renamed mid-round still maps
-    cfg["class_map"] = {**{class_folder(c.name): c.id for c in classes}, **{c.name: c.id for c in classes}}
-    cfg["fill_classes"], cfg["holdout_ids"] = fill_ids, holdout_ids
-    run = BootstrapRun(project_id=project.id, round=rnd, status="training", config=json.dumps(cfg),
-                       model_arch=arch, epochs=epochs, train_images=len(labeled),
-                       target_images=len(targets), message="Preparing the training set…")
-    job = TrainJob(project_id=project.id, version_id=0, model_arch=arch)   # no version: own set, below
-    db.add_all([run, job])
-    db.flush()
-    run.train_job_id = job.id
-    run.job_id = jobs.open_job(db, project.id, "bootstrap", total=len(targets),
-                               params={"round": rnd, "model_arch": arch, "epochs": epochs,
-                                       "train_images": len(labeled), "mode": req.mode,
-                                       **({"fill_classes": fill_ids, "holdout_images": len(holdout_ids)}
-                                          if fill else {})},
-                               actor=actor, agent=agent, request_key=request_key,
-                               ref_table="bootstrap_runs", ref_id=run.id).id
-    job.params = json.dumps({"bootstrap_run": run.id, "bootstrap_round": rnd})
-    db.commit()                          # job stays "queued" with no pid until launched — see refresh()
-    try:
-        data = build_dataset(project, train, _dataset_dir(job.id))
-    except Exception as e:
-        run.status, run.error, run.finished_at = "failed", f"Could not build the training set: {e}", _now()
-        db.delete(job)
-        db.commit()
-        raise BootstrapError(run.error) from e
-    job.params = json.dumps({
-        "data": str(data), "epochs": epochs, "imgsz": imgsz,
-        "batch": auto_batch(len(train), imgsz), "patience": 0, "device": req.device,
-        "task": task, "is_rtdetr": False,
-        "extra": {"val": False},    # tiny sets: no held-out split, so per-epoch validation is wasted time
-        "bootstrap_run": run.id, "bootstrap_round": rnd,
-        "weight_name": f"Bootstrap r{rnd}{' fill' if fill else ''} · {Path(arch).stem} · {len(labeled)} imgs",
-    })
-    run.message = f"Starting training on {len(labeled)} labeled image(s)…"
-    db.commit()
-    _release_gpu()
-    try:
-        trainer.launch(db, job)
-    except Exception as e:
-        run.status, run.error, run.finished_at = "failed", f"Could not start the worker: {e}", _now()
-        job.status = "failed"
-        db.commit()
-        raise BootstrapError(run.error) from e
-    return run
-
+    return train, labeled, targets, fill_ids, holdout_ids, arch
 
 def _release_gpu():
     try:
         from . import sam
         sam.release_gpu()
-    except Exception:
-        pass        # SAM never loaded / not installed — nothing to free
+    except Exception:       # SAM never loaded / not installed — nothing to free
+        log.debug("SAM GPU release skipped", exc_info=True)
 
 
-def _dataset_dir(job_id: int) -> Path:
-    return RUNS_DIR / f"job_{job_id}" / "dataset"
+def _dataset_dir(job: TrainJob | None) -> Path | None:
+    """Where the round's training set is copied: inside its training step's run folder."""
+    return trainer.run_dir(job) / "dataset" if job is not None else None
+
+
+def _drop_dataset(db, run: BootstrapRun):
+    d = _dataset_dir(db.get(TrainJob, run.train_job_id) if run.train_job_id else None)
+    if d is not None:
+        shutil.rmtree(d, ignore_errors=True)   # copies — not needed any more
+
+
+def _end(db, run: BootstrapRun, status: str, *, error: str = "", message: str | None = None,
+         result: dict | None = None):
+    """End the round and whichever of its steps is still open, through the job list (finish time, event).
+    A step that already ended keeps its own status."""
+    for step in (run.train_job_id, run.autolabel_job_id):
+        if step:
+            jobs.close_job(db, step, status, error=error)
+    if message is not None:
+        run.message = message
+    run.phase = ""
+    jobs.close_job(db, run.id, status, error=error, result=result)
+
+
+def _done_result(run: BootstrapRun) -> dict:
+    try:
+        rep = json.loads(run.report or "{}")
+    except ValueError:
+        rep = {}
+    return {"round": run.round, "weight_id": run.weight_id, "message": run.message, **rep}
 
 
 def build_dataset(project: Project, images: list[ImageAsset], out: Path) -> Path:
@@ -400,7 +455,7 @@ def _save(db, iid: int, seen: str, preds: list[dict], class_map: dict, *, job_id
     for p in preds:
         annotations.add(db, iid, class_map[p["class_name"]], p["kind"], p["data"], actor="job",
                         confidence=p["confidence"], origin="bootstrap", source_model=source_model, job_id=job_id)
-    db.execute(update(ImageAsset).where(ImageAsset.id == iid).values(status="auto")
+    db.execute(update(ImageAsset).where(ImageAsset.id == iid).values(status=status.AUTO)
                .execution_options(synchronize_session=False))
     db.commit()
     return "labeled"
@@ -412,7 +467,7 @@ def label_phase(db, run_id: int, weight_id: int | None):
     db.refresh(run)
     if run.status not in ACTIVE:
         return                                  # stopped meanwhile
-    shutil.rmtree(_dataset_dir(run.train_job_id), ignore_errors=True)   # copies — not needed any more
+    _drop_dataset(db, run)
     if not weight_id:
         raise BootstrapError("Training finished without a best.pt.")
     project = db.get(Project, run.project_id)
@@ -429,16 +484,12 @@ def label_phase(db, run_id: int, weight_id: int | None):
     targets = [(im.id, im.filename, im.status) for im in project.images
                if is_target(im, refresh_unreviewed, relabel_rejected, other_tools)]
 
-    job = AutolabelJob(project_id=project.id, model_name=f"Bootstrap r{run.round}", total=len(targets))
-    db.add(job)
-    db.commit()
-    run.status, run.weight_id, run.autolabel_job_id = "labeling", weight_id, job.id
-    run.target_images = len(targets)
+    job = _labeling_step(db, run, f"Bootstrap r{run.round}", len(targets), weight_id)
     run.message = f"Labeling {len(targets)} image(s)…"
     db.commit()
 
     labeled, skipped, log, errors = [], [], [], []
-    tracker = jobs.Tracker(db, run.job_id) if run.job_id else None
+    tracker = jobs.Tracker(db, run.id)
     for n, (iid, filename, seen) in enumerate(targets, 1):
         line = f"[{n}/{job.total}] {filename}"
         path = storage.image_path(project.id, filename)
@@ -453,7 +504,7 @@ def label_phase(db, run_id: int, weight_id: int | None):
                 [jobs.shape(p["class_name"], p["kind"], p["data"], conf=p["confidence"], p=p) for p in preds],
                 [], cfg.get("max_overlap", 0.7))
             preds = [k["p"] for k in kept]
-            outcome = _save(db, iid, seen, preds, class_map, job_id=run.job_id or None,
+            outcome = _save(db, iid, seen, preds, class_map, job_id=run.id,
                             source_model=f"weight:{weight_id}")
         except Exception as e:                  # one unreadable image must not end the round
             db.rollback()
@@ -477,20 +528,16 @@ def label_phase(db, run_id: int, weight_id: int | None):
         job.skipped = json.dumps(skipped)
         job.labeled_image_ids = json.dumps(labeled)
         job.log = "\n".join(log[-300:])
-        if tracker:
-            if labeled and labeled[-1] == iid:
-                tracker.touched(iid, seen)
-            tracker.step(n, force=n == len(targets))
+        if labeled and labeled[-1] == iid:
+            tracker.touched(iid, seen)
+        tracker.step(n, force=n == len(targets))
         db.commit()
 
     if targets and len(skipped) == len(targets):
         raise BootstrapError(f"Every image failed — first error: {errors[0]}")
-    job.status = "done"
-    db.refresh(run)
-    if run.status in ACTIVE:
-        run.status, run.finished_at = "done", _now()
-        run.message = (f"Labeled {job.images_labeled} of {job.total} image(s) · "
-                       f"+{job.annotations_added} annotations")
+    _end(db, run, "done", message=f"Labeled {job.images_labeled} of {job.total} image(s) · "
+                                  f"+{job.annotations_added} annotations", result=None)
+    _set_result(db, run)
     db.commit()
 
 
@@ -517,10 +564,27 @@ def _holdout_report(db, project: Project, cfg: dict, weight_id: int, fill_ids: l
             for i, v in enumerate((tp, fp, fn)):
                 tally[cid][i] += v
     min_f1 = cfg.get("min_f1", 0.5)
-    classes, approved = {}, []
+    pick = cfg.get("pick_route", False)
+    sam_rows = _sam_holdout(project, cfg, held, fill_ids) if pick and held else {}
+    classes, approved, replace = {}, [], []
     for cid in fill_ids:
         tp, fp, fn = tally[cid]
         row = {"class_id": cid, **prompts.rate(tp, fp, fn), "holdout_objects": tp + fn}
+        if pick:
+            has_prompts = bool(_prompts_of(next(c for c in project.classes if c.id == cid)))
+            sam = sam_rows.get(cid)
+            if sam is not None:
+                row["sam_f1"] = sam["f1"]
+            if has_prompts and (sam is None or tp + fn == 0 or sam["f1"] >= row["f1"] or row["f1"] < min_f1):
+                why = ("no held-out example to compare on" if sam is None or tp + fn == 0
+                       else f"SAM 3 held-out F1 {sam['f1']} ≥ model {row['f1']}" if sam["f1"] >= row["f1"]
+                       else f"model held-out F1 {row['f1']} < {min_f1}")
+                row["route"], row["decision"] = "sam", f"kept SAM 3's objects ({why})"
+                classes[names[cid]] = row
+                continue
+            row["route"] = "model"
+            if has_prompts:
+                replace.append(cid)
         if not held:
             row["decision"] = "added (not scored: fewer than %d labeled images)" % HOLDOUT_MIN
             approved.append(cid)
@@ -528,38 +592,98 @@ def _holdout_report(db, project: Project, cfg: dict, weight_id: int, fill_ids: l
             row["decision"] = "added (not scored: no held-out example of this class)"
             approved.append(cid)
         elif row["f1"] >= min_f1:
-            row["decision"] = "added"
+            if tp + fn < MIN_HOLDOUT_OBJECTS:
+                row["decision"] = (f"added (scored on only {tp + fn} held-out object(s) — too few to trust; "
+                                   "check this class in Review)")
+                row["unverified"] = True
+            else:
+                row["decision"] = "added"
             approved.append(cid)
         else:
             row["decision"] = (f"not added: held-out F1 {row['f1']} < {min_f1} — label more images with this "
                                "class and run again")
+        if pick and cid not in approved:
+            row["route"] = "none"
+        elif pick and cid in replace:
+            row["decision"] += f" — replaces SAM 3's unreviewed objects (SAM held-out F1 {row.get('sam_f1')})"
         classes[names[cid]] = row
+    replace = [c for c in replace if c in approved]
+    shaky = [n for n, r in classes.items() if r.get("unverified") or "not scored" in r["decision"]]
     return {"evaluated": bool(held), "holdout_images": len(held), "min_f1": min_f1, "classes": classes,
-            "added_classes": [names[c] for c in approved], "approved_ids": approved}
+            "added_classes": [names[c] for c in approved], "approved_ids": approved, "unverified_classes": shaky,
+            **({"replace_ids": replace, "replaced_classes": [names[c] for c in replace]} if pick else {})}
+
+
+def _sam_holdout(project: Project, cfg: dict, held: list[ImageAsset], fill_ids: list[int]) -> dict[int, dict]:
+    """SAM 3 with each class's saved prompts on the held-out images — the same images the model is scored on, so the
+    two are compared fairly. A class's phrases are pooled and near-copies dropped, as find-all does. → {class_id: rate}."""
+    from . import sam
+    phrases = {c.id: [t.strip()[:80] for t in _prompts_of(c)[:3] if isinstance(t, str) and t.strip()]
+               for c in project.classes if c.id in fill_ids}
+    phrases = {cid: v for cid, v in phrases.items() if v}
+    if not phrases:
+        return {}
+    allp = sorted({p for v in phrases.values() for p in v})
+    conf = cfg.get("sam_conf", 0.4)
+    tally = {cid: [0, 0, 0] for cid in phrases}
+    for im in held:
+        path = storage.image_path(project.id, im.filename)
+        if not path.exists():
+            continue
+        try:
+            found = sam.predict_phrases(str(path), "sam3.pt", allp, conf=conf, device=cfg.get("device", "auto"))
+        except sam.SamError as e:
+            log.warning("SAM on held-out image %s failed: %s", im.filename, e)
+            return {}                        # no fair comparison possible: every class keeps SAM's objects
+        for cid, v in phrases.items():
+            pool = sorted((r for ph in v for r in found.get(ph, []) if r.get("bbox")), key=lambda r: -r["score"])
+            kept = []
+            for r in pool:
+                if all(jobs.iou(r["bbox"], k["bbox"]) < cfg.get("max_overlap", 0.7) for k in kept):
+                    kept.append(r)
+            truth = [jobs.box_of(a.kind, a.data_obj) for a in im.annotations if a.class_id == cid
+                     and jobs.box_of(a.kind, a.data_obj)]
+            for i, n in enumerate(prompts.match(kept, truth)):
+                tally[cid][i] += n
+    try:
+        sam.release_gpu()
+    except Exception:
+        log.debug("SAM GPU release skipped", exc_info=True)
+    return {cid: prompts.rate(*t) for cid, t in tally.items()}
 
 
 def _fill_save(db, iid: int, seen: str, preds: list[dict], names: dict, class_map: dict, *, job_id,
-               source_model: str, max_overlap: float) -> tuple[int, int]:
+               source_model: str, max_overlap: float, replace_ids: set | None = None) -> tuple[int, int]:
     """Add what is new to one image — nothing existing is replaced or removed, and its status stays
     (an unlabeled image becomes auto). → (boxes added, duplicates skipped); (-1, 0) if the image
     changed meanwhile."""
     if not jobs.claim_image(db, iid, seen):
         db.rollback()
         return -1, 0
-    existing = [jobs.shape(names.get(a.class_id), a.kind, a.data_obj)
-                for a in db.query(Annotation).filter(Annotation.image_id == iid).all()]
+    rows = db.query(Annotation).filter(Annotation.image_id == iid).all()
+    removed = 0
+    if replace_ids:                  # pick_route: the model took these classes over from another tool
+        for a in [a for a in rows if a.class_id in replace_ids and a.source == "model"
+                  and (a.origin or "") not in OWN_ORIGINS + ("bootstrap_fill",)]:
+            annotations.remove(db, a, actor="job", job_id=job_id)
+            rows.remove(a)
+            removed += 1
+    existing = [jobs.shape(names.get(a.class_id), a.kind, a.data_obj) for a in rows]
     new = [jobs.shape(names[class_map[p["class_name"]]], p["kind"], p["data"], conf=p["confidence"], p=p)
            for p in preds]
     kept, dropped = jobs.drop_duplicates(new, existing, max_overlap)
     if not kept:
-        db.rollback()
+        if removed:
+            db.commit()
+        else:
+            db.rollback()
         return 0, dropped
     for k in kept:
         p = k["p"]
         annotations.add(db, iid, class_map[p["class_name"]], p["kind"], p["data"], actor="job",
                         confidence=p["confidence"], origin="bootstrap_fill", source_model=source_model, job_id=job_id)
     if seen == "new":
-        db.execute(update(ImageAsset).where(ImageAsset.id == iid).values(status="auto")
+        db.execute(update(ImageAsset).where(ImageAsset.id == iid).values(status=status.AUTO)
                    .execution_options(synchronize_session=False))
     db.commit()
     return len(kept), dropped
@@ -577,17 +701,13 @@ def fill_phase(db, run: BootstrapRun, project: Project, cfg: dict, weight_id: in
     approved = set(report.pop("approved_ids"))
     run.report = json.dumps(report)
     targets = [(im.id, im.filename, im.status) for im in fill_targets(project)]
-    job = AutolabelJob(project_id=project.id, model_name=f"Bootstrap r{run.round} fill", total=len(targets))
-    db.add(job)
-    db.commit()
-    run.status, run.weight_id, run.autolabel_job_id = "labeling", weight_id, job.id
-    run.target_images = len(targets)
+    job = _labeling_step(db, run, f"Bootstrap r{run.round} fill", len(targets), weight_id)
     run.message = f"Adding {', '.join(report['added_classes']) or 'nothing'} to {len(targets)} image(s)…"
     db.commit()
 
     conf = cfg.get("conf", 0.4)
     labeled, skipped, log, errors = [], [], [], []
-    tracker = jobs.Tracker(db, run.job_id) if run.job_id else None
+    tracker = jobs.Tracker(db, run.id)
     for n, (iid, filename, seen) in enumerate(targets, 1):
         line = f"[{n}/{job.total}] {filename}"
         path = storage.image_path(project.id, filename)
@@ -598,8 +718,9 @@ def fill_phase(db, run: BootstrapRun, project: Project, cfg: dict, weight_id: in
             preds = inference.predict(f"weight:{weight_id}", str(path), project.task_type, conf,
                                       cfg.get("iou", 0.5), cfg.get("device", "auto"), db)
             preds = [p for p in preds if p["confidence"] >= conf and class_map.get(p["class_name"]) in approved]
-            added, dropped = _fill_save(db, iid, seen, preds, names, class_map, job_id=run.job_id or None,
-                                        source_model=f"weight:{weight_id}", max_overlap=cfg.get("max_overlap", 0.7))
+            added, dropped = _fill_save(db, iid, seen, preds, names, class_map, job_id=run.id,
+                                        source_model=f"weight:{weight_id}", max_overlap=cfg.get("max_overlap", 0.7),
+                                        replace_ids=set(report.get("replace_ids", [])))
         except Exception as e:
             db.rollback()
             skipped.append(filename)
@@ -610,8 +731,7 @@ def fill_phase(db, run: BootstrapRun, project: Project, cfg: dict, weight_id: in
                 labeled.append(iid)
                 job.images_labeled += 1
                 job.annotations_added += added
-                if tracker:
-                    tracker.touched(iid, seen)
+                tracker.touched(iid, seen)
                 log.append(f"{line} — {added} object(s) added" + (f", {dropped} duplicate(s) skipped" if dropped else ""))
             elif added < 0:
                 log.append(f"{line} — changed by hand meanwhile, left alone")
@@ -621,8 +741,7 @@ def fill_phase(db, run: BootstrapRun, project: Project, cfg: dict, weight_id: in
         job.skipped = json.dumps(skipped)
         job.labeled_image_ids = json.dumps(labeled)
         job.log = "\n".join(log[-300:])
-        if tracker:
-            tracker.step(n, force=n == len(targets))
+        tracker.step(n, force=n == len(targets))
         db.commit()
     if targets and len(skipped) == len(targets):
         raise BootstrapError(f"Every image failed — first error: {errors[0]}")
@@ -631,24 +750,47 @@ def fill_phase(db, run: BootstrapRun, project: Project, cfg: dict, weight_id: in
     if cfg.get("auto_check", True) and targets:
         run.message = "Rule-checking the filled images…"
         db.commit()
-        j = db.get(Job, run.job_id) if run.job_id else None
         imgs = [im for im in (db.get(ImageAsset, t[0]) for t in targets) if im is not None]
         try:
-            checked = checks.check_images(db, project, imgs, actor="agent", agent=(j.agent if j and j.agent else "bootstrap"))
+            checked = checks.check_images(db, project, imgs, actor="agent", agent=run.agent or "bootstrap",
+                                          on_route=tracker.touched, job_id=run.id)
+            tracker.step(len(targets), force=True)        # …and keep those statuses for a rollback
         except checks.CheckError as e:
             checked = {"skipped": str(e)}
     report.update({"images_labeled": job.images_labeled, "annotations_added": job.annotations_added,
                    "skipped": len(skipped), "check": checked})
-    job.status = "done"
-    db.commit()                    # (refresh below re-reads the run: anything unsaved would be lost)
-    db.refresh(run)
     run.report = json.dumps(report)
-    if run.status in ACTIVE:
-        run.status, run.finished_at = "done", _now()
-        run.message = (f"Added {job.annotations_added} object(s) to {job.images_labeled} image(s)"
-                       + (f" · {checked['ready']} → ready, {checked['fix']} → fix"
-                          if checked and "ready" in checked else ""))
+    shaky = [n for n in report.get("unverified_classes", []) if n in report["added_classes"]]
+    routes = {}
+    for n, row in report.get("classes", {}).items():
+        routes.setdefault(row.get("route"), []).append(n)
+    _end(db, run, "done", message=(f"Added {job.annotations_added} object(s) to {job.images_labeled} image(s)"
+                                   + (f" · model: {', '.join(routes['model'])}" if routes.get("model") else "")
+                                   + (f" · SAM 3 kept: {', '.join(routes['sam'])}" if routes.get("sam") else "")
+                                   + (f" · nobody good enough: {', '.join(routes['none'])}" if routes.get("none") else "")
+                                   + (f" · {checked['ready']} → ready, {checked['fix']} → fix"
+                                      if checked and "ready" in checked else "")
+                                   + (f" · not verified (too few held-out examples): {', '.join(shaky)}" if shaky else "")))
+    _set_result(db, run)
     db.commit()
+
+
+def _labeling_step(db, run: BootstrapRun, name: str, total: int, weight_id: int) -> AutolabelJob:
+    """The round moves on to labeling: its labeling step (an AutolabelJob row, for the Auto-label page's log)."""
+    job = AutolabelJob(project_id=run.project_id, model_name=name, total=total, parent_id=run.id,
+                       type="bootstrap_labeling", actor=run.actor, agent=run.agent)
+    db.add(job)
+    db.flush()
+    run.phase, run.weight_id, run.autolabel_job_id = "labeling", weight_id, job.id
+    run.target_images = run.total = total         # the scope as it is now (images may have changed since start)
+    db.commit()
+    return job
+
+
+def _set_result(db, run: BootstrapRun):
+    """What the job list (and an agent) reads about a finished round."""
+    if run.status in jobs.FINISHED_OK:
+        run.result = json.dumps(_done_result(run))
 
 
 def fail(db, run_id: int, error: str):
@@ -658,17 +800,10 @@ def fail(db, run_id: int, error: str):
     if run is None:
         return
     db.refresh(run)
-    shutil.rmtree(_dataset_dir(run.train_job_id), ignore_errors=True)
+    _drop_dataset(db, run)
     if run.status in ACTIVE:
-        run.status, run.error, run.finished_at = "failed", error, _now()
-        _close_autolabel(db, run, error)
+        _end(db, run, "failed", error=error)
         db.commit()
-
-
-def _close_autolabel(db, run: BootstrapRun, error: str):
-    aj = db.get(AutolabelJob, run.autolabel_job_id) if run.autolabel_job_id else None
-    if aj and aj.status == "running":
-        aj.status, aj.error = "failed", error
 
 
 # ── server side ──────────────────────────────────────────────────────
@@ -694,11 +829,7 @@ def refresh(db, run: BootstrapRun) -> BootstrapRun:
         if not _worker_running(run, job):
             db.refresh(run)
             if run.status in ACTIVE:
-                run.status, run.finished_at = "failed", _now()
-                run.error = "The worker stopped unexpectedly — see the training log on the Train page."
-                _close_autolabel(db, run, run.error)
-                if job and job.status in ("queued", "running"):
-                    job.status = "failed"
+                _end(db, run, "failed", error="The worker stopped unexpectedly — see the training log on the Train page.")
                 db.commit()
     return run
 
@@ -707,10 +838,7 @@ def stop(db, run: BootstrapRun) -> BootstrapRun:
     job = _train_job(db, run)
     if job and run.status in ACTIVE:
         trainer.kill_worker(job)        # the same worker trains and then labels
-    if job and job.status in ("queued", "running"):
-        job.status = "stopped"
     if run.status in ACTIVE:
-        run.status, run.finished_at, run.message = "stopped", _now(), "Stopped."
-        _close_autolabel(db, run, "Stopped by user")
+        _end(db, run, "cancelled", message="Stopped.")
     db.commit()
     return run

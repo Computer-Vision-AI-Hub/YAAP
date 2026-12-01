@@ -1,9 +1,9 @@
 """Image upload/list/patch/delete + annotation replace."""
-from conftest import make_png_bytes
+from conftest import create_project, make_png_bytes
 
 
 def _project(client, task_type="detect"):
-    return client.post("/api/projects", json={"name": "P", "task_type": task_type}).json()["id"]
+    return create_project(client, task=task_type, classes=(), n_images=0)[0]
 
 
 def test_upload_creates_image_with_dimensions(client):
@@ -99,3 +99,15 @@ def test_replace_annotations_rejects_unknown_class(client):
     r = client.put(f"/api/projects/{pid}/images/{iid}/annotations", json=payload)
     assert r.status_code == 200 and r.json()["dropped_unknown_class"] == 1
     assert [a["class_id"] for a in r.json()["annotations"]] == [cid]
+
+
+def test_fixing_a_rejected_image_clears_the_reviewers_note(client, make_project):
+    pid, cids, iids = make_project()
+    iid, cid = iids[0], cids[0]
+    box = {"class_id": cid, "kind": "bbox", "data": {"x": 1, "y": 1, "w": 10, "h": 10}}
+    client.put(f"/api/projects/{pid}/images/{iid}/annotations", json={"annotations": [box]})
+    client.patch(f"/api/projects/{pid}/images/{iid}", json={"status": "fix", "review_note": "box too wide"})
+    r = client.put(f"/api/projects/{pid}/images/{iid}/annotations", json={"annotations": [box]})
+    assert r.json()["status"] == "labeled" and r.json()["review_note"] == ""
+    im = next(i for i in client.get(f"/api/projects/{pid}/images").json() if i["id"] == iid)
+    assert im["review_note"] == ""

@@ -31,6 +31,7 @@
     const defaults = [
       ["GET", /\/api\/system\/device$/, () => ({ torch: null, cuda: false, devices: [], message: "" })],
       ["POST", /\/api\/system\/(here|leaving)(\?.*)?$/, () => ({ ok: true })],
+      ["GET", /\/api\/team\/status$/, () => ({ enabled: false, hosting: false, addrs: [], port: 8812, fingerprint: "", members: 0 })],
     ];
     window.fetch = async (url, opts = {}) => {
       const method = (opts.method || "GET").toUpperCase();
@@ -52,18 +53,23 @@
     return calls;
   }
 
-  async function boot({ routes = [], hash = "" } = {}) {
+  async function boot({ routes = [], hash = "", member = false } = {}) {
     // the real shell, so tests break if index.html's ids change
     const html = await (await realFetch("/frontend/index.html")).text();
     const doc = new DOMParser().parseFromString(html, "text/html");
     doc.querySelectorAll('head link[rel="stylesheet"][href^="/static/"]').forEach(l =>
       document.head.append(document.importNode(l, true)));
+    const scriptsDoc = doc.cloneNode(true);
     doc.querySelectorAll("script").forEach(s => s.remove());
     document.body.innerHTML = doc.body.innerHTML;
 
     const calls = installMockApi(routes);
     if (hash) history.replaceState(null, "", hash);
-    for (const src of ["/static/js/api.js", "/static/js/editor.js", "/static/js/app.js"]) await loadScript(src);
+    // the scripts in index.html's order; member: true = as the members' app (port 8812) serves the page,
+    // with member.js right after api.js
+    const srcs = [...scriptsDoc.querySelectorAll("script[src]")].map(x => x.getAttribute("src")).filter(x => x.startsWith("/static/js/"));
+    if (member) srcs.splice(srcs.indexOf("/static/js/api.js") + 1, 0, "/static/js/member.js");
+    for (const src of srcs) await loadScript(src);
     // the editor clips boxes to the image, so the "file" must be as big as the test images claim (100×100)
     const c = document.createElement("canvas"); c.width = c.height = 100;
     const PNG_100 = c.toDataURL("image/png");

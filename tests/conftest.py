@@ -25,9 +25,8 @@ def _clean_db():
     Base.metadata.create_all(engine)
     shutil.rmtree(PROJECTS_DIR, ignore_errors=True)
     PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
-    from backend.services import jobs
-    jobs.cancel_leave()                 # no idle-shutdown state leaks between tests
-    jobs._agent_seen = 0.0
+    from backend import runtime
+    runtime.reset()                     # no in-memory state (tabs, shutdown, agent, logins) leaks between tests
     yield
 
 
@@ -45,6 +44,34 @@ def make_png_bytes(w=64, h=48, color=(200, 60, 60)):
     buf = io.BytesIO()
     Image.new("RGB", (w, h), color).save(buf, "PNG")
     return buf.getvalue()
+
+
+def create_project(client, *, name="P", task="detect", classes=("cat",), n_images=1, size=(100, 100),
+                   color_step=20, filename="{i}.png"):
+    """A project with classes and uploaded images, made through the API. → (project id, class ids, image ids).
+    color_step: each image's red channel grows by this much (0 = all images alike, which duplicate-detection
+    tests rely on). filename: a format string with {i}. The classes get the order they are listed in."""
+    pid = client.post("/api/projects", json={"name": name, "task_type": task}).json()["id"]
+    cids = [client.post(f"/api/projects/{pid}/classes", json={"name": c}).json()["id"] for c in classes]
+    iids = []
+    if n_images:
+        w, h = size
+        files = [("files", (filename.format(i=i), make_png_bytes(w, h, ((200 + i * color_step) % 255, 9, 9) if color_step
+                                                                  else (200, 60, 60)), "image/png"))
+                 for i in range(n_images)]
+        iids = [c["id"] for c in client.post(f"/api/projects/{pid}/images", files=files).json()["created"]]
+    return pid, cids, iids
+
+
+@pytest.fixture
+def make_project(client):
+    """create_project with the client already bound: make_project(n_images=3, task="segment") → (pid, cids, iids)."""
+    return lambda **kw: create_project(client, **kw)
+
+
+def put_annotations(client, pid, iid, anns, **extra):
+    """The editor's save: PUT the image's whole annotation set (extra: e.g. expect_ids=[…])."""
+    return client.put(f"/api/projects/{pid}/images/{iid}/annotations", json={"annotations": anns, **extra})
 
 
 def pytest_sessionfinish(session, exitstatus):

@@ -160,5 +160,48 @@ test(async t => {
   document.querySelector("#prevImg").click(); await t.sleep(200);
   t.check("…and coming back keeps this one's",
     S.images[S.curImage].id === firstId && S.editor.history.length === steps, S.editor.history.length);
+  // ── the reviewer's note is shown where the image is fixed
+  S.images[S.curImage === 0 ? 1 : 0].review_note = "box on Power too wide";
+  const withNote = S.images[S.curImage === 0 ? 1 : 0];
+  const noteAt = () => document.querySelector("#edReviewNote");
+  S.curImage = S.images.indexOf(withNote) - 1;
+  document.querySelector("#nextImg").click(); await t.sleep(300);
+  t.check("an image with a review note shows it in the editor", !noteAt().hidden && noteAt().textContent.includes("box on Power too wide"), noteAt().textContent);
+  document.querySelector("#nextImg").click(); await t.sleep(300);
+  t.check("…and the next image without one hides it", noteAt().hidden, noteAt().textContent);
+  // ── a number key relabels the selected shape · P is no detect tool · the shortcut card · no outline crosses itself
+  await t.go("#/p/1/classes"); await t.go("#/p/1/annotate");
+  const key = k => document.body.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true }));
+  const e4 = S.editor; await drawBox(e4); e4.assignPendingClass(1); e4.select(0); key("2");
+  t.check("a number key relabels the selected shape (as the class button does)", e4.anns[0].class_id === 2 && S.activeClassId === 2, e4.anns[0].class_id);
+  key("b"); key("p");
+  t.check("P is not a tool in a detect project", S.editor.tool !== "polygon" && !document.querySelector('[data-tool="polygon"]').offsetParent, S.editor.tool);
+  const help = document.querySelector("#edHelp .ed-help-pop").textContent;
+  t.check("the ⌨ Shortcuts card lists the box tool and no outline tool for a detect project", help.includes("Draw a box") && !help.includes("Draw an outline"));
+  e4.anns = [{ class_id: 1, kind: "polygon", source: "manual", confidence: 1, data: { points: [[10, 10], [60, 10], [60, 60], [10, 60]] } }];
+  e4.setTool("select"); e4.select(0); e4.history = []; e4.future = [];
+  e4._down(at(e4, 60, 10)); e4._move(at(e4, 60, 80)); e4._up();
+  t.check("a vertex dragged so the outline crosses itself is put back", JSON.stringify(e4.anns[0].data.points[1]) === "[60,10]", e4.anns[0].data.points);
+  t.check("…with a message", [...document.querySelectorAll("#toastHost > *")].some(x => x.textContent.includes("cross itself")));
+  t.check("polyCrosses: a bow-tie crosses, a square and a concave shape do not",
+    polyCrosses([[0, 0], [10, 10], [10, 0], [0, 10]]) && !polyCrosses([[0, 0], [10, 0], [10, 10], [0, 10]]) && !polyCrosses([[0, 0], [10, 0], [10, 10], [5, 3], [0, 10]]));
+  // ── SAM assist: the slider stops at 0.015 · the hint tells the truth while SAM loads · a box that gives nothing is retried
+  await t.go("#/p/1/classes"); await t.go("#/p/1/annotate");
+  const hint = () => document.querySelector("#samHint").textContent;
+  t.check("the SAM simplify slider stops at 0.015", document.querySelector("#samSimplify").max === "0.015");
+  const calls = [], real = [API.samPredict, API.samModels, API.samWarmup]; let release; const warmed = new Promise(r => { release = r; });
+  API.samModels = async () => ({ ultralytics: true, models: [{ name: "sam3.pt", label: "SAM 3" }] });
+  API.samWarmup = () => warmed;                      // the server answers a prompt only once SAM is loaded
+  API.samPredict = async (pid, iid, b) => { await warmed; calls.push(b.prompt); return calls.length === 1 ? { results: [] }
+    : { results: [{ polygon: [[1, 1], [9, 1], [9, 9]], bbox: { x: 1, y: 1, w: 8, h: 8 }, score: 0.9 }] }; };
+  document.querySelector('[data-tool="sam"]').click(); await t.sleep(60);
+  t.check("while SAM loads the hint says so", /warming up/.test(hint()), hint());
+  S.editor.samBox = { x0: 10, y0: 10, x1: 50, y1: 50 }; S.editor.opts.onSamPrompt(S.editor); await t.sleep(60);
+  t.check("a prompt made meanwhile says it waits for SAM (not 'warming up' with nothing happening)", /loading SAM/.test(hint()), hint());
+  release({}); await t.sleep(150);
+  t.check("a box that gives no mask is asked again with 10 % room", calls.length === 2 && calls[1].type === "box"
+    && Math.abs(calls[1].box[0] - 6) < 1e-6 && Math.abs(calls[1].box[2] - 54) < 1e-6, calls);
+  t.check("…and then the mask arrives", S.editor.samPending.length === 1, hint());
+  [API.samPredict, API.samModels, API.samWarmup] = real;
 });
 </script>

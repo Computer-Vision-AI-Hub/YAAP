@@ -1,11 +1,9 @@
-# Using YAAP
+# Using YAAP as PRO
 
-How to do things in YAAP. Part A is the everyday workflow; Part B is a guide to each feature, with a quick test for
-each one. For what every part of the code does, see [FUNCTIONS.md](FUNCTIONS.md); to install, see [README.md](README.md).
+How to do things in YAAP - Part A is the everyday workflow; Part B is a guide to each feature, with a quick test for
+each one.
 
-**Contents** — A1 Get started · A2 Annotate · A3 Image states · A4 Review · A5 Auto-label · A6 Work with an AI agent ·
-A7 Troubleshooting · Part B feature guides (1–15)
-
+***
 After pulling changes: rebuild (`docker compose up --build`) and hard-refresh the browser (Ctrl+Shift+R).
 Automated backend tests: `pytest tests -q` (models are mocked; the UI, real SAM 3 and SSH need the manual checks in Part B).
 
@@ -40,9 +38,40 @@ yolo detect train data=data/projects/1/versions/v3/data.yaml model=yolo26s.pt ep
 
 ## A2. Annotate
 
+Annotate walks the images that are **not approved yet** — an approved image is finished. To change one, open it from
+**Images** (filter *Approved*) or **Review → Approved**: it opens with the note "✓ Approved — any change sends it back to
+Review", and saving a change does exactly that. When every image is approved, Annotate says so.
+
 Keys in the editor: `S` SAM assist · `B` box · `P` polygon · `V` select · `H` / Space pan · `F` fit · `1`–`9` / `0`
 class · `←` / `→` image · `↵` accept the SAM mask · `Del` remove · `Esc` discard · `E` find all like this ·
 `Ctrl+Z` / `Ctrl+Shift+Z` undo / redo. Saving is automatic. Details: Part B §6, §12, §13.
+The **⌨ Shortcuts** card (bottom left of the editor, on hover) lists the keys of the project's task. A number key labels the shape
+waiting for a class, a SAM result, or — when none waits — the selected shape (the same as clicking the class). `P` exists only in
+segmentation projects.
+
+**Numbers are checked when a request is made**: version split ratios (not negative, not all 0), resize (0 keeps the size, up to 4096)
+and augmentation multiplier (1–10); training epochs ≥ 1, batch −1 (automatic) or ≥ 1, image size 32–4096; auto-label confidence and
+overlap 0–1; project settings within their ranges. Auto-label and Training refuse a model of another task than the project's
+(a detect model in a segment project, …). Class prompts are kept without duplicates, and a deleted project's id is never given to
+a new project. An agent that passes a wrong, unknown or missing argument gets the usual `{ok:false, error:{code:"INVALID_INPUT", message, hint}}`
+with the parameters of the tool — an unknown one is refused, not silently dropped.
+
+**NaN and Infinity** in a request are refused (422); one already stored never breaks a page (it reads as empty / the default).
+**Pretrained models** (the names without a ★) are downloaded the first time you use one, once — the dropdowns say "downloads on
+first use", the project's Activity notes it, and offline the error says to upload the weights (Auto-label → Weights) or copy
+them into `data/models`.
+
+**SAM outlines (segmentation):** the *simplify* slider stops at 0.015 (above ~0.015 outlines lose their shape) and shows the number
+of points the outline has; while SAM loads (first use, 10–20 s) a click says "loading SAM…" and is answered when it is ready; a box
+that gives no mask is tried once more with 10 % room; messages say *outline* instead of *box*. **Boxes → outlines**
+(Auto-label → SAM 3, segmentation projects): every box (and every rectangle a box became on import) becomes the outline SAM draws for it (a box prompt per box); boxes SAM cannot
+match stay boxes, the images go to *auto*, the run can be rolled back and the boxes return.
+
+**Shapes are checked on save** (editor, team members, imports, agents): a box or outline is clipped to the image (one entirely
+outside is refused), an outline needs ≥ 3 different points, an area and must not cross itself (a vertex edit that would make it
+cross is taken back), a detect project keeps boxes (an outline is stored as its bounding box) and a segment project keeps
+outlines (a box becomes a rectangle). Splits are `train` / `val` / `test` or empty; a confidence is 0–1. On the Images page ✓ on
+a *Needs fix* tile asks before approving it unchanged.
 
 ## A3. Image states
 
@@ -111,15 +140,20 @@ Part B §6–§8, §11 explain each tool.
 YAAP can be driven by an agent over MCP (Claude Code or any MCP client). The split: **the agent plans and checks,
 YAAP executes and records every change, a person approves.** It is off until you turn it on.
 
-**Set up (once)** — the **Auto-label → 🤖 Agent** tab (red: pictures may leave your machine) shows the same steps with this project's number
+**Set up** — everything is on the **Auto-label → 🤖 Agent** tab (red: pictures may leave your machine), in three steps:
 
-```bash
-YAAP_MCP=1 docker compose up -d --build        # turns on http://127.0.0.1:8811/mcp
-claude mcp add --transport http yaap http://127.0.0.1:8811/mcp
-```
+1. **Allow agents on this computer** — a switch, off by default. It takes effect at once, no restart; off again makes YAAP
+   refuse every agent call. (`YAAP_MCP=1` in the environment keeps agents on, for scripts.)
+2. **Connect Claude Code — once**, in a terminal on this computer (the tab has a Copy button):
+   `claude mcp add --transport http yaap http://127.0.0.1:8811/mcp`. Below it the tab shows when an agent last used YAAP
+   ("claude-code used YAAP 2 min ago"), so you can see the connection works.
+3. **Give it a task** — start `claude` in a terminal and paste one of the commands the tab lists for this project (each has
+   a Copy button; "Do the next step" is the one to start with). Claude Code asks before each YAAP action: answer
+   *“Yes, and don't ask again”* for the yaap tools to let it work through a task. It never approves images — you do, in
+   Review — never changes your own labels, and every job it starts can be rolled back in Activity.
 
-Optional: `YAAP_MCP_TOKEN` (bearer token), `YAAP_MCP_ALLOWED_HOSTS` (extra Host values). After a rebuild or restart,
-run `/mcp` in Claude Code to reconnect. The Claude Code plugin in `integrations/claude-code/` bundles the server entry,
+Optional: `YAAP_MCP_TOKEN` (bearer token — the tab then shows the connect command with the header),
+`YAAP_MCP_ALLOWED_HOSTS` (extra Host values). After a restart of YAAP, run `/mcp` in Claude Code to reconnect. The Claude Code plugin in `integrations/claude-code/` bundles the server entry,
 a skill and the commands below; `integrations/AGENTS.md` has the same rules for other agents.
 
 **Commands in Claude Code** (`<id>` = the project's number):
@@ -161,13 +195,24 @@ What to know:
   a sample and tells you how many pictures it used.
 - **The fill trains on your labels only.** Machine-labeled images lack the very classes being filled in; training on
   them would teach the model that those classes are background.
+- **Which source per class:** every class is compared — SAM 3's saved prompts and the model on the same held-out images —
+  and keeps the better one; where the model wins, SAM's unreviewed objects of that class are replaced (`pick_route`, on by
+  default). With `pick_route=false` only the classes without prompts are added, next to what is there.
 - **Held-out score.** With ≥10 labeled images, ~20 % are kept out of training to score on; a class is added only at
-  F1 ≥ 0.5. With very few examples of a class in the held-out set the score means little — the agent says so.
+  F1 ≥ 0.5. With very few examples of a class in the held-out set the score means little: below 5 held-out objects the class is still
+  added but marked *unverified* (in the job result and its message) — check it in Review.
 - **Big jobs ask first**: a write above 100 images needs the exact count confirmed; the agent tells you its plan
   first. A job can be cancelled (`cancel_job`) or undone (`rollback_job`; your later edits are kept).
 - **What an agent can't do**: create / rename / delete classes, images or projects; change settings; approve (unless
   *Agent may approve images* is on); edit an approved image; change a box you made without your approval for that
   box; pass file paths.
+- **The rule check also learns a size** per class (the labeled outlines' min / max as a share of the image, widened 0.4× / 2.5×): a
+  machine outline far outside it (a background mask, a speck) sends the image to `fix` — with one class that is all the check can
+  see, and the note says so. The *edge-truncated* flag is not raised for a class whose own labeled shapes often (≥ 20 %) touch the
+  image border.
+- **Rolling back a fill** also puts back the statuses its rule check set (and removes the check's notes) on images the fill added
+  nothing to; a box the fill added and its own rule check then removed as a stray is not counted as a later edit, so those images are
+  reset too.
 - **Policy** is under *Classes → Agents*: how review works, what the agent may see (full images, crops only, nothing),
   whether it may approve, and whether Bootstrap may also learn from agent-checked images.
 - **Privacy**: with a hosted agent, pictures it looks at are sent to its model provider — see *What the agent may see*.
@@ -175,7 +220,50 @@ What to know:
   class, what is missing, the next step), and a box to **tell the agent what's wrong** — short remarks it reads
   next time, together with your corrections.
 
-## A7. Troubleshooting
+## A7. Team mode — others annotate on your computer
+
+One computer is **main**. Other people on the same network open main's address in a browser, sign in with a key and
+annotate the images you hand them. Nothing is installed on their side and nothing is copied: their work is saved
+straight into main's project, with their name on it. Your own YAAP (port 8811) stays reachable from your computer only.
+
+**Main**
+
+1. Start with team mode: `./yaap-team.sh` (or `./yaap-team.sh cpu`). It opens port **8812** to your local network.
+   If a firewall is running: `sudo ufw allow 8812/tcp`.
+2. Rail → **Team → Members**. Check *This computer's address*, then **Start hosting** (the card turns red while
+   the port accepts sign-ins). Add each person with a name and how many days their key is valid (1–90, default 7).
+   The key is shown **once** — copy it and send it together with the address, e.g. `https://192.168.1.20:8812`.
+3. Prepare the project as usual (classes, guidelines, images; auto-label first if you like).
+4. **Team → Distribute**: tick which images (by state), who gets them and how big a share each (2 = twice as many
+   as 1), and whether you keep a share. **Preview** shows the count per person; **Distribute** hands them out.
+5. While an image is with a member, it is read-only for you, and jobs and agents skip it. **Take back** (Distribute
+   page) returns a member's unfinished images to you.
+6. What members finish arrives in **Review** as *Ready*. The top of the Review screen has a button per member;
+   choose one to see only their images, or **Approve all from …**. **Accept** approves; **Reject** asks what to fix
+   and sends the image back to that member with your note.
+7. **Overview** shows a table per member: working, to review, approved, sent back, last seen.
+8. When you are finished: **Stop hosting**. To cut one person off, **Revoke** their key — it stops working at once
+   and their unfinished images come back to you. **+7 days** extends a key.
+
+**Member**
+
+1. Join the same Wi-Fi and open the address you were sent. The browser warns about the certificate (it is main's
+   own); compare the fingerprint with the one on main's Team page, then continue.
+2. Paste your key. **Your work** lists the projects with images for you.
+3. **My images** has four filters: *To do*, *Needs fix* (sent back, with main's note), *Sent*, *Accepted*.
+4. Open an image, annotate (SAM click and box prompts run on main's GPU), press **Done**. For an image with nothing
+   on it: *Mark empty*. **Sent — take back** undoes Done until main has decided.
+5. Accepted images are read-only. Closing the browser loses nothing — sign in again with the same key.
+
+**Good to know**
+
+- Main must stay on and on the network; if it sleeps, members can't work.
+- Guest and company Wi-Fi often block computer-to-computer traffic — use a phone hotspot.
+- Ten wrong keys from one computer block it for a minute. Sign-ins, failed attempts, added and revoked keys are in
+  the **Team log**; handing out, taking back, finishing, approving and sending back are in the project's **Activity**.
+- A key gives access only to that person's images in the editor — not to other images, projects, models or settings.
+
+## A8. Troubleshooting
 
 | Symptom | Cause and fix |
 |---|---|
@@ -186,6 +274,9 @@ What to know:
 | The agent says a project doesn't exist | Another data folder is mounted: the container must mount your usual `./data` |
 | Everything slow with thousands of images | Lists are paged 50 at a time; the image list itself is still loaded in full — keep the browser tab on one project |
 | `docker compose up --build` reinstalls torch every time | It shouldn't: torch has its own Docker layer before `requirements.txt`. The first build after a Dockerfile change downloads it once |
+| A member can't open main's address | Hosting is off (Team → Members), the firewall blocks port 8812, the address is wrong, or the Wi-Fi isolates devices (try a phone hotspot) |
+| A member is told to sign in again | Their key expired or was revoked — extend it (**+7 days**) or add them again |
+| "This image is assigned to …" when you edit or run a job | A member has it — wait for Done, or **Take back** on Team → Distribute |
 | "No images to annotate" | The chosen section is empty — go back to Images and pick another filter |
 | A class shows "needs your labels" though a model labeled it | The class has no boxes from a prompt or a trained model — label ~10 images that contain it, then run the fill |
 | Labels look shifted after importing a dataset | Check the export: some Roboflow exports have labels that don't match their images (found in two Jetson Nano exports) — view a few images with labels before training |
@@ -274,7 +365,7 @@ Open the annotator from an Images filter that has no images → "No images to an
 ## 4. Version health statistics (Versions → ♥ Health)
 
 1. Generate a version, wait until it is `ready`, click **♥ Health**.
-2. Check: score /100, warnings (empty split, class with few labels, class missing in val/test, imbalance, leakage), images per split, labels per class (train/val/test), objects-per-image histogram, object size/shape, duplicates.
+2. Check: score /100, warnings (empty split, class with few labels, class missing in val/test, imbalance, leakage — identical files, and Roboflow-named copies/augmentations of one photo in several splits), images per split, labels per class (train/val/test), objects-per-image histogram, object size/shape, duplicates.
 3. Results are cached in the version; works for old versions too (computed from the exported files).
 
 Good test: a version with a class that has only a few labels, or the same image in train and val → expect warnings.
@@ -298,11 +389,12 @@ clicks and boxes on the same image answer in ~0.2 s. A box around the part gives
 click in its middle (UP_board: mean outline IoU .79 vs .47) — drag a box, then refine with clicks. After a mask
 appears, a class key (`1`–`9`, `0`) labels and accepts it.
 
-**In the editor (one image):** SAM tool (`S`) → drag a box around one example → the **E** button (find all like this, shortcut `E`). Adjust *min score*.
+**In the editor (one image):** SAM tool (`S`) → drag a box around one example → the **E** button (find all like this, shortcut `E`). Adjust *min score* (default 40 %; on UP_board 25 % gave ~21 wrong boxes per image, 70 % precision .64).
 YAAP then walks through the matches one by one: the current box is highlighted in yellow and a panel asks for its class.
 - Pick a class (click or `1`–`9`) → it moves to the next box. Matches you've labeled turn into that class's colour.
 - **🗑 Erase box** (`Del` / `X`) removes a wrong match. `←` / `→` (or Skip) move between boxes without labeling.
-- **✓ Done** (`Enter`) adds the labeled boxes and leaves out the unlabeled ones. `Esc` / ✕ discards everything (asks first if you already labeled some).
+- Each object you label next glides to the middle of the screen (a small one is zoomed in), so you always see which one it is.
+- **✓ Done** (`Enter`) adds the labeled boxes and leaves out the unlabeled ones. `Esc` / ✕ stops the same way — what you labeled is kept, also when you move to another image, pick another tool or leave the editor mid-walk (`Ctrl+Z` takes them back).
 
 **Whole dataset:** Auto-label → *Find all by concept — SAM 3*.
 1. Tick the classes to find (each has an editable phrase, default = the class name, e.g. "USB port"), set min score and scope. One run handles all ticked classes; if two phrases hit the same object, the higher score wins.
@@ -363,10 +455,23 @@ Your original image files are never modified — the training set is a temporary
 4. Back on Auto-label the card shows "+N labeled since the last round" and "N rejected" → **⚡ Run round N+1**: it trains
    on everything you accepted and re-labels what you rejected.
 
-Options: base model, epochs (auto: 300 for ≤15 images, 150 for 30, down to 50 for 90+), image size (640; use 1280 for small
+Options: base model, epochs (auto: about 1000 optimizer steps — 300 epochs for up to ~20 images, 200 for 40–80, 77 for 200, never below 50; the old rule gave 80 images only 56 epochs and round 2 came out worse), image size (640; use 1280 for small
 objects — batch is lowered automatically for larger sizes), min confidence (0.4), duplicate overlap (0.7, see section 11),
 re-label unreviewed, re-label rejected, and **also replace predictions made by SAM or Run a model** (off: a round only
 replaces its own earlier guesses — on VisDrone, round 1 replacing SAM's boxes lowered truck F1 from .64 to .43).
+**Tick it once you have corrected some of Find all's images**: the model then learns from your corrections and relabels the rest.
+Left off, a round after *Find all* has almost nothing to label and the uncorrected SAM output stays (benchmark 2026-11, find all →
+fix 30 images → Bootstrap: UP_board F1 .29 kept vs .96 replaced, HIT-UAV .40 vs .59; on Dart and the UI_2025 shapes, where SAM
+names the objects well, replacing changed little). The card says how many images keep SAM's predictions and points to this option.
+
+**Compare with SAM 3 per class** (Options) is the better way after *Find all* once 10+ images are labeled: the model trains on
+your images only, keeps 2 or more of them aside, and both SAM 3 (with each class's saved prompts) and the model are scored per
+class on those. Each class keeps the better source: SAM's objects stay where SAM scores the same or higher; where the model
+scores higher, SAM's unreviewed objects of that class are replaced by the model's; a class without prompts is added when the
+model scores ≥ 0.5. Your labels are never touched and the round rolls back. The finished round says which class went where
+("model: USB, CPU · SAM 3 kept: board"). Benchmark 2026-11-24 (10 labels → find all → this round vs. the plain fill):
+RaspberryPI F1 .74 → .98, Dart .75 → .78, cap_colour .84 → .86, UP_board .86 → .87, UI_2025 and HIT-UAV equal. With only 2
+held-out images per comparison, a class with few objects is decided on little evidence; ties keep SAM 3.
 Each round is also a normal training job (Train page, labeled "bootstrap round N") and registers its weights as
 "Bootstrap rN · yolo11n · K imgs" — usable in *Run a model*, Test model, or as an active-learning ranker.
 **Stop** (on the card, or stop/✕ on the Train page) ends the whole round; images labeled so far keep their predictions.
@@ -393,6 +498,14 @@ Quick test: a detect project with ~10 annotated and ~30+ unlabeled images → Bo
 
 - **Auto-label / Find all never overwrite your work in progress.** If you save, approve or reject an image while a
   job is processing it, the job leaves that image alone (its log says "changed by hand meanwhile, left alone").
+- **Find all on images you labeled or approved:** where it adds boxes the image goes back to *auto* (the new boxes are
+  unchecked; your own stay). The Find-all card asks before it starts on *All images*, and the job log and result list how many
+  images went back (`back_to_review`).
+- **Splits keep photo copies together.** Generating a version deals Roboflow-named copies of one photo (`…_jpg.rf.<hash>_augN`)
+  into the same split; the health report warns when a version has copies in several.
+- **One labeling run at a time per project.** Auto-label, Find all and Bootstrap take the same images from each other and
+  share the GPU, so starting one while another is running is refused (409, "…is still running — wait for it, or cancel it
+  first"). Ranking (Active learning) and training on the Train page are not blocked.
 - **"Replace existing annotations" only replaces.** If the model finds nothing on an image (or only classes the
   project doesn't have), the image keeps its annotations and status — an approved image is never emptied.
 - **Closing the tab no longer kills a running job.** The idle shutdown waits until auto-label, Find all, ranking,
@@ -432,7 +545,10 @@ the editor — now keeps **one box per object**:
 
 Set *Duplicate overlap* in the Bootstrap options, the *Run a model* card and the *Find all* card; lower it to merge more
 aggressively, 1 keeps everything. Job logs say how many duplicates were skipped ("…, 2 duplicate(s) skipped").
-In the editor, *Find all like this* leaves out matches on objects that already have a box ("· 3 already labeled").
+In the editor, SAM leaves out objects that already have a box or outline — for a click / box (`S`: "this object already has
+a box") and for *Find all like this* (`E`: "· 3 already labeled"). An object counts as labeled when SAM's shape overlaps one
+closely, or lies inside one and fills a good part of it (a tight mask in your looser box). A small object inside a big box —
+a chip on the board you boxed — is still suggested.
 
 **Run a model on rejected images:** the *Scope* list has *Rejected images (needs fix)*. It ticks *Replace
 existing annotations* for you, so the new boxes replace the rejected ones; the images go back to Review.
@@ -495,39 +611,3 @@ hexagons found, 1 wrong outline, earlier annotations unchanged on all 89 images,
 *Run a model* is not the tool for this: it predicts every class the model knows (already-boxed objects are skipped,
 but near-misses are not), and Bootstrap only labels images without human labels.
 
----
-
-## 15. Fixes from the VisDrone end-to-end test (2026-11-08)
-
-What changed for you (details and the test numbers: `~/yaap-visdrone-test/2026-11-08/report/REPORT.md`):
-
-- **Editor never loses an edit.** An edit made while a save is running is saved right after it; if the server doesn't take
-  a save, ←/→ / Exit stay on the image (the save retries every 5 s); closing the tab with unsaved edits asks first.
-- **Changes made elsewhere are merged.** If a job (find-all, Run a model, Bootstrap) or another tab changes the image you
-  have open, your next save merges: your edits stay, their new boxes are added. Boxes of a class deleted elsewhere are
-  dropped with a message instead of blocking every save.
-- **Dense images:** a click picks the smallest box under the cursor (Alt-click cycles through a stack); dragging a box no
-  longer rebuilds the annotation list on every mouse move (4 fps → smooth with 900 boxes); inside a tiny box a drag moves it.
-- **Class keys:** `1`–`9` and `0` (10th class) label a box that waits for its class; `Enter` labels it with the active
-  class; drawing the next box labels the waiting one with the active class instead of dropping it.
-- **Drawing:** boxes are clipped at the left/top edge too; at high zoom 1–4 px objects can be boxed; a window resize keeps
-  the zoom; double-click closes a polygon without a duplicate point; the class picker stays inside the canvas.
-- **SAM:** an answer that arrives after you moved to the next image is dropped; clicks made while SAM is busy are sent once
-  it answers; find-all runs at SAM 3's native 1008 px.
-- **Review:** Approve/Reject buttons ignore double clicks and un-approving an image without labels makes it *new*
-  again (it used to count as labeled and train Bootstrap as background); a fast second `R` in Quick Review no longer
-  rejects the next image unseen.
-- **Uploads / import / export:** corrupt files leave nothing behind; rotated phone photos are stored upright; TIFF is stored
-  as PNG; an import gives `train/x.jpg` the labels of `train/x.txt` (not `valid/x.txt`) and skips a malformed label line
-  with a message; class names stay unique and new classes never reuse an export index; versions list images that could not
-  be exported (⚠) instead of dropping them silently; downloaded `data.yaml` files work on any machine; two raw exports at
-  once both work; Test model always uses the version's own test split.
-- **Training offline:** pretrained weights in `data/models` are used instead of re-downloaded; the AMP-check weights
-  (`yolo26n.pt`) and the plot font are preloaded; a root-owned `data/models/Ultralytics` no longer crashes training. Use
-  `docker compose exec -u yaap yaap …` for commands inside the container.
-- **Idle shutdown:** closing one of several YAAP tabs no longer stops the app; a deferred shutdown doesn't survive a restart.
-- **Database:** WAL mode and a 30 s lock wait — a busy database no longer fails a whole find-all job.
-- **Classification and segmentation (2026-11-09):** the classification editor opens again (it crashed), class keys tag
-  the image; a project only accepts its own kind of label; Bootstrap has an *Image size* field (224 for classification);
-  SAM clicks reuse the image's encoding (2.7 s → 0.2 s per click); the Generate page shows images that keep an imported
-  split, with *Re-split everything*.

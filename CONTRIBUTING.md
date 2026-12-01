@@ -21,8 +21,9 @@ releases.
    discussed before you invest time in it.
 2. Fork, branch, make your change.
 3. Keep PRs focused — one fix or feature per PR is easier to review.
-4. Test your change locally (`docker compose up --build`) before opening
-   the PR; there's no CI yet, so manual verification matters.
+4. Run `tools/check.sh` before opening the PR: ruff, a check of the frontend scripts, the numbers in the docs, the
+   backend tests (in Docker) and the frontend tests (headless Chrome). The same checks run in GitHub Actions
+   (`.github/workflows/check.yml`). Then try the change in the app (`docker compose up --build`).
 
 ## Reporting bugs
 

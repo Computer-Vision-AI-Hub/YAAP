@@ -9,6 +9,8 @@ from pathlib import Path
 
 import yaml
 
+from .sources import source_key
+
 SPLITS = ("train", "val", "test")
 IMG_EXT = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 MIN_LABELS_PER_CLASS = 30
@@ -40,7 +42,7 @@ def compute(vdir: Path, task: str) -> dict:
         try:
             raw = yaml.safe_load((vdir / "data.yaml").read_text()).get("names", {})
             names = [raw[k] for k in sorted(raw)] if isinstance(raw, dict) else list(raw)
-        except Exception:
+        except (OSError, yaml.YAMLError, AttributeError, KeyError, TypeError):   # no or odd data.yaml: no names
             names = []
 
     split_images: dict[str, int] = {}
@@ -50,6 +52,7 @@ def compute(vdir: Path, task: str) -> dict:
     sizes = Counter()
     aspects = Counter()
     hashes: dict[str, list[str]] = defaultdict(list)             # md5 -> [split, ...]
+    sources: dict[str, list[str]] = defaultdict(list)            # source photo (sources.py) -> [split, ...]
 
     for split in SPLITS:
         sdir = vdir / split
@@ -65,6 +68,8 @@ def compute(vdir: Path, task: str) -> dict:
                 per_class[cdir.name][split] += len(files)
                 for f in files:
                     hashes[_md5(f)].append(split)
+                    if source_key(f.name):
+                        sources[source_key(f.name)].append(split)
             split_images[split] = n
             split_empty[split] = per_class.get("_unlabeled", Counter())[split]
             continue
@@ -74,6 +79,8 @@ def compute(vdir: Path, task: str) -> dict:
         empty = 0
         for img in images:
             hashes[_md5(img)].append(split)
+            if source_key(img.name):
+                sources[source_key(img.name)].append(split)
             lbl = sdir / "labels" / f"{img.stem}.txt"
             lines = [ln.split() for ln in lbl.read_text().splitlines() if ln.strip()] if lbl.exists() else []
             if not lines:
@@ -109,6 +116,8 @@ def compute(vdir: Path, task: str) -> dict:
 
     dup_within = sum(len(v) - 1 for v in hashes.values() if len(v) > 1)
     dup_cross = sum(1 for v in hashes.values() if len(set(v)) > 1)
+    leaky = [v for v in sources.values() if len(set(v)) > 1]          # one photo, copies in several splits
+    leak_photos, leak_images = len(leaky), sum(len(v) for v in leaky)
 
     hist = Counter(min(c, 10) for c in per_image_counts)
     warnings: list[dict] = []
@@ -143,6 +152,10 @@ def compute(vdir: Path, task: str) -> dict:
             warn("error", f"{dup_cross} identical image(s) appear in more than one split (leakage).", 15)
         elif dup_within:
             warn("info", f"{dup_within} duplicate image file(s) within the same split.", 3)
+        if leak_photos:
+            warn("warn", f"{leak_photos} source photo(s) have copies in more than one split ({leak_images} images; "
+                         "augmented or re-exported versions of the same photo) — validation and test scores will look "
+                         "better than they are. Re-split on the Generate page.", 12)
         if sizes and sizes["small"] / sum(sizes.values()) > 0.6:
             warn("info", "Most objects are very small (<1% of the image) — consider a larger image size.", 3)
 
@@ -154,6 +167,7 @@ def compute(vdir: Path, task: str) -> dict:
                             "max": max(per_image_counts, default=0),
                             "hist": [hist.get(i, 0) for i in range(11)]},
         "box_size": dict(sizes), "aspect": dict(aspects),
-        "duplicates": {"within_split": dup_within, "cross_split": dup_cross},
+        "duplicates": {"within_split": dup_within, "cross_split": dup_cross,
+                       "source_photos_in_several_splits": leak_photos, "source_photo_images_affected": leak_images},
         "warnings": warnings, "score": max(0, min(100, score)),
     }

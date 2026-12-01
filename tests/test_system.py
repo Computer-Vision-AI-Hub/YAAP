@@ -1,7 +1,7 @@
 """Auto-shutdown signal endpoints (see watch-idle.sh) and the guard that
 must refuse to arm while a training job is active."""
 from backend.db import SessionLocal, TrainJob
-from backend.routers.models import LEAVE_MARKER
+from backend.services.jobs import LEAVE_MARKER
 
 
 def test_leaving_writes_marker_when_idle(client):
@@ -21,7 +21,6 @@ def test_here_clears_marker(client):
 def test_leaving_refuses_while_job_running(client):
     LEAVE_MARKER.unlink(missing_ok=True)
     pid = client.post("/api/projects", json={"name": "P"}).json()["id"]
-    vid_row = None
     db = SessionLocal()
     try:
         job = TrainJob(project_id=pid, version_id=1, model_arch="yolo11n.pt", status="running")

@@ -1,14 +1,47 @@
-/* YAAP API client — thin fetch wrappers. */
+/* YAAP API client — thin fetch wrappers, and the one place where a request is made, retried and failed.
+
+   Every failure is thrown as an Error with:
+     .status   the HTTP status, or 0 when the server could not be reached
+     .offline  true when the server could not be reached (no answer at all)
+     .message  the server's "detail", or "YAAP isn't answering — is it still running?" when offline
+   Pages keep their own handling of specific statuses (the editor merges on 409 and turns read-only on 423;
+   a team member's browser goes to the key page on 401) — they see the same error, unchanged.
+
+   Reads are retried: a GET that gets no answer, or a 502 / 503 / 504, is tried again after RETRY_DELAYS ms.
+   Writes (POST / PUT / PATCH / DELETE) are NEVER retried — the editor's save protocol (annotate-save.js) decides
+   itself when to send again, and a blind second POST could start a second job. */
+const RETRY_DELAYS = [500, 1500];
+const RETRY_STATUS = [502, 503, 504];
+const OFFLINE_MESSAGE = "YAAP isn't answering — is it still running?";
+
 const API = {
-  async _j(url, opts = {}) {
-    const r = await fetch(url, { headers: { "Content-Type": "application/json" }, ...opts });
-    if (!r.ok) {
+  retryDelays: RETRY_DELAYS,          // (tests set this to [0, 0])
+
+  // fetch + JSON + the error shape + read retries. `extraHeaders`: the members' app adds its own.
+  async request(url, opts = {}, extraHeaders = {}) {
+    const method = (opts.method || "GET").toUpperCase();
+    const delays = method === "GET" ? API.retryDelays : [];
+    for (let attempt = 0; ; attempt++) {
+      let r;
+      try {
+        r = await fetch(url, { headers: { "Content-Type": "application/json", ...extraHeaders }, ...opts });
+      } catch (e) {
+        if (!(e instanceof TypeError)) throw e;                       // an abort etc. is not "offline"
+        if (attempt < delays.length) { await new Promise(res => setTimeout(res, delays[attempt])); continue; }
+        throw Object.assign(new Error(OFFLINE_MESSAGE), { status: 0, offline: true });
+      }
+      if (r.ok) return r.json();
+      if (RETRY_STATUS.includes(r.status) && attempt < delays.length) {
+        await new Promise(res => setTimeout(res, delays[attempt]));
+        continue;
+      }
       let msg = r.statusText;
       try { msg = (await r.json()).detail || msg; } catch (_) {}
-      throw Object.assign(new Error(msg), { status: r.status });
+      throw Object.assign(new Error(msg), { status: r.status, offline: false });
     }
-    return r.json();
   },
+
+  _j(url, opts = {}) { return API.request(url, opts); },
 
   // projects & classes
   projects:      ()            => API._j("/api/projects"),
@@ -31,6 +64,20 @@ const API = {
   addClass:      (pid, b)      => API._j(`/api/projects/${pid}/classes`, { method: "POST", body: JSON.stringify(b) }),
   updateClass:   (pid, cid, b) => API._j(`/api/projects/${pid}/classes/${cid}`, { method: "PATCH", body: JSON.stringify(b) }),
   deleteClass:   (pid, cid)    => API._j(`/api/projects/${pid}/classes/${cid}`, { method: "DELETE" }),
+
+  // team mode (main's side)
+  teamStatus:     ()         => API._j("/api/team/status"),
+  teamMembers:    ()         => API._j("/api/team/members"),
+  teamEvents:     ()         => API._j("/api/team/events"),
+  teamAddMember:  (b)        => API._j("/api/team/members", { method: "POST", body: JSON.stringify(b) }),
+  teamExtend:     (id, b)    => API._j(`/api/team/members/${id}/extend`, { method: "POST", body: JSON.stringify(b) }),
+  teamRevoke:     (id)       => API._j(`/api/team/members/${id}`, { method: "DELETE" }),
+  teamPreview:    (pid, b)   => API._j(`/api/projects/${pid}/team/distribute/preview`, { method: "POST", body: JSON.stringify(b) }),
+  teamDistribute: (pid, b)   => API._j(`/api/projects/${pid}/team/distribute`, { method: "POST", body: JSON.stringify(b) }),
+  teamReclaim:    (pid, b)   => API._j(`/api/projects/${pid}/team/reclaim`, { method: "POST", body: JSON.stringify(b) }),
+  teamHosting:    (b)        => API._j("/api/team/hosting", { method: "POST", body: JSON.stringify(b) }),
+  teamApproveAll: (pid, b)   => API._j(`/api/projects/${pid}/team/approve-all`, { method: "POST", body: JSON.stringify(b) }),
+  teamProgress:   (pid)      => API._j(`/api/projects/${pid}/team/progress`),
 
   // images
   images:      (pid)           => API._j(`/api/projects/${pid}/images`),
@@ -74,6 +121,8 @@ const API = {
   autolabelPreview: (pid, jid) => API._j(`/api/projects/${pid}/autolabel/${jid}/preview`),
   testModel: (pid, b)          => API._j(`/api/projects/${pid}/test-model`, { method: "POST", body: JSON.stringify(b) }),
   device:    ()                => API._j("/api/system/device"),
+  agents:    ()                => API._j("/api/system/agents"),
+  setAgents: (on)              => API._j("/api/system/agents", { method: "PUT", body: JSON.stringify({ enabled: on }) }),
   async uploadWeight(file, task, pid) {
     const fd = new FormData(); fd.append("file", file);
     const r = await fetch(`/api/models/upload?task=${task}&pid=${pid}`, { method: "POST", body: fd });
@@ -83,6 +132,7 @@ const API = {
 
   // SAM
   samModels:  ()               => API._j("/api/sam/models"),
+  samBoxesToOutlines: (pid, b) => API._j(`/api/projects/${pid}/sam/boxes-to-outlines`, { method: "POST", body: JSON.stringify(b || {}) }),
   samWarmup:  (b)              => API._j("/api/sam/warmup", { method: "POST", body: JSON.stringify(b || {}) }),
   samPredict: (pid, iid, b)    => API._j(`/api/projects/${pid}/images/${iid}/sam`, { method: "POST", body: JSON.stringify(b) }),
 

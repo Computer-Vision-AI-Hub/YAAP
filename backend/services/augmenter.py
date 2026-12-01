@@ -79,6 +79,27 @@ def build_augment(ops: dict):
     return t
 
 
+class _Staged:
+    """Resize first, then the augmentation — with the polygon points shifted by half a pixel around the second stage.
+    albumentations treats a keypoint as a pixel INDEX (a flip maps x to w-1-x) while YAAP's coordinates are continuous
+    (a flip maps x to w-x), so without the shim every flipped / rotated copy had its outlines off by one pixel. A resize
+    maps continuous coordinates correctly as it is, so it stays outside the shim."""
+    def __init__(self, first, second):
+        self.first, self.second = first, second
+
+    def __call__(self, **kw):
+        r = self.first(**kw)
+        shifted = [(k[0] - 0.5, k[1] - 0.5, *k[2:]) for k in r["keypoints"]]
+        r = self.second(image=r["image"], bboxes=r["bboxes"], bbox_ids=r["bbox_ids"], keypoints=shifted,
+                        kp_ids=r["kp_ids"])
+        r["keypoints"] = [(k[0] + 0.5, k[1] + 0.5, *k[2:]) for k in r["keypoints"]]
+        return r
+
+
+def compose_staged(preprocess, augment):
+    return _Staged(compose(preprocess, with_targets=True), compose(augment, with_targets=True))
+
+
 def compose(transforms, with_targets: bool):
     A = _A()
     if not with_targets:
@@ -108,7 +129,7 @@ def apply(pipeline, image: np.ndarray, annotations: list[dict]) -> tuple[np.ndar
                 bboxes.append([x1, y1, x2, y2]); bbox_ids.append(i)
         elif ann["kind"] == "polygon":
             for j, (px, py) in enumerate(ann["data"]["points"]):
-                keypoints.append((min(max(px, 0), w - 1), min(max(py, 0), h - 1)))
+                keypoints.append((min(max(px, 0), w), min(max(py, 0), h)))
                 kp_ids.append(i * 100000 + j)      # scalar id: ann_idx * 1e5 + point_idx
 
     res = pipeline(image=image, bboxes=bboxes, bbox_ids=bbox_ids,
@@ -129,7 +150,7 @@ def apply(pipeline, image: np.ndarray, annotations: list[dict]) -> tuple[np.ndar
         poly_pts.setdefault(ai, {})[pj] = (float(px), float(py))
     for ai, pts in poly_pts.items():
         ordered = [pts[k] for k in sorted(pts)]
-        clipped = [[float(min(max(px, 0), ow - 1)), float(min(max(py, 0), oh - 1))] for px, py in ordered]
+        clipped = [[float(min(max(px, 0), ow)), float(min(max(py, 0), oh))] for px, py in ordered]
         # drop polygons that collapsed outside the frame
         xs = [p[0] for p in clipped]; ys = [p[1] for p in clipped]
         if len(clipped) >= 3 and (max(xs) - min(xs)) > 2 and (max(ys) - min(ys)) > 2:

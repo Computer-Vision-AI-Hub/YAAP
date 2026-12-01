@@ -2,8 +2,10 @@
 #
 #   docker compose up --build            → GPU (NVIDIA), http://127.0.0.1:8811
 #   docker compose --profile cpu up yaap-cpu --build   → CPU fallback
+#   ./yaap-team.sh                       → team mode: members' app on port 8812, open to the LAN
 #
-# The UI binds to 127.0.0.1 only — it is NOT reachable from the network.
+# The UI binds to 127.0.0.1 only — it is NOT reachable from the network
+# (only team mode opens port 8812, and members still need a key from Team → Members).
 # All data persists in ./data (and ./seg_models) on the host
 
 services:
@@ -18,6 +20,8 @@ services:
     container_name: yaap
     ports:
       - "127.0.0.1:8811:8811"     # localhost only — change to "8811:8811" for LAN access
+      # team mode: the members' app. Closed to the network unless started with ./yaap-team.sh
+      - "${YAAP_TEAM_BIND:-127.0.0.1}:8812:8812"
     volumes:
       - ./data:/app/data
       - ./seg_models:/app/seg_models
@@ -26,11 +30,14 @@ services:
     shm_size: "8gb"               # DataLoader workers need shared memory
     environment:
       # Download these once at first start.
-      PRELOAD_MODELS: "sam3.pt yolo11n.pt yolo26n.pt"
+      PRELOAD_MODELS: "sam3.pt yolo11n.pt yolo26n.pt yolo11n-seg.pt yolo11n-cls.pt"
       PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"  
-      # Agents (MCP) — off unless YAAP_MCP=1 is set in the shell or .env: http://127.0.0.1:8811/mcp
+      # Agents (MCP) at http://127.0.0.1:8811/mcp — switched on in the app (Auto-label → Agent); YAAP_MCP=1 keeps them on
       YAAP_MCP: ${YAAP_MCP:-0}
       YAAP_MCP_TOKEN: ${YAAP_MCP_TOKEN:-}       # optional bearer token
+      # Team mode (members annotate on this computer from their browsers) — off unless ./yaap-team.sh starts it
+      YAAP_TEAM: ${YAAP_TEAM:-0}
+      YAAP_HOST_ADDRS: ${YAAP_HOST_ADDRS:-}     # this computer's LAN addresses, shown to members
     deploy:
       resources:
         reservations:
@@ -51,12 +58,15 @@ services:
     container_name: yaap-cpu
     ports:
       - "127.0.0.1:8811:8811"
+      - "${YAAP_TEAM_BIND:-127.0.0.1}:8812:8812"
     volumes:
       - ./data:/app/data
       - ./seg_models:/app/seg_models
       - ~/.ssh:/home/yaap/.ssh:ro   # SSH training mode (key auth); needs host UID == container UID
     restart: unless-stopped
     environment:
-      PRELOAD_MODELS: "sam3.pt"
+      YAAP_TEAM: ${YAAP_TEAM:-0}
+      YAAP_HOST_ADDRS: ${YAAP_HOST_ADDRS:-}
+      PRELOAD_MODELS: "sam3.pt yolo11n.pt yolo11n-seg.pt yolo11n-cls.pt"
       YAAP_MCP: ${YAAP_MCP:-0}
       YAAP_MCP_TOKEN: ${YAAP_MCP_TOKEN:-}

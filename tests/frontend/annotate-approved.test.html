@@ -1,0 +1,41 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>annotate-approved</title>
+<script src="harness.js"></script>
+<script>
+// Annotate walks the images that are not approved yet; an approved one opened on purpose still opens (with a note);
+// with everything approved it says so.
+test(async t => {
+  const PROJECT = { id: 1, name: "P", task_type: "detect", image_count: 4, annotated_count: 2,
+    classes: [{ id: 1, name: "car", color: "#f00" }] };
+  let IMAGES = [["approved", 1], ["new", 2], ["approved", 3], ["labeled", 4]].map(([status, id]) =>
+    ({ id, filename: `i${id}.png`, width: 100, height: 100, status, annotation_count: status === "new" ? 0 : 1, split: "" }));
+  await t.boot({ routes: [
+    ["GET", /\/api\/projects$/, () => []],
+    ["GET", /\/api\/projects\/1$/, () => PROJECT],
+    ["GET", /\/images$/, () => IMAGES.map(x => ({ ...x }))],
+    ["GET", /\/images\/\d+\/annotations$/, () => []],
+  ] });
+  const open = async hand => { S.curImage = 0; await t.go("#/p/1/classes", 50); if (hand) setHandoff("annotate", hand); await t.go("#/p/1/annotate", 300); };
+
+  await open();
+  t.check("Annotate leaves the approved images out", document.querySelector("#imgPos").textContent === "1/2" &&
+    S.images.map(i => i.id).join() === "2,4", { pos: document.querySelector("#imgPos").textContent, ids: S.images.map(i => i.id) });
+
+  await open({ imageId: 3 });
+  t.check("an approved image opened on purpose still opens", document.querySelector("#edFn").textContent === "i3.png",
+    document.querySelector("#edFn")?.textContent);
+  const note = document.querySelector("#edReviewNote");
+  t.check("…with a note that a change sends it back to Review", !note.hidden && /Approved/.test(note.textContent), note.textContent);
+  t.check("…and the other approved image stays out", !S.images.some(i => i.id === 1), S.images.map(i => i.id));
+
+  await open({ imageId: 1, scope: "approved" });
+  t.check("the Approved scope (Images / Review → Approved) keeps all approved images", S.images.map(i => i.id).join() === "1,3",
+    S.images.map(i => i.id));
+
+  IMAGES = IMAGES.map(x => ({ ...x, status: "approved" }));
+  await open();
+  t.check("everything approved: Annotate says so and points to Images", /All 4 images are approved/.test(document.querySelector("#stage").textContent),
+    document.querySelector("#stage").textContent.trim().slice(0, 120));
+});
+</script>

@@ -7,11 +7,13 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from . import jsonsafe
 from .db import init_db
-from .services import jobs
-from .routers import (activity, annotations, bootstrap, datasets, images, jobs as jobs_router, models,
-                      projects, quality, sam, training)
+from .routers import activity, annotations, bootstrap, datasets, images, models, projects, quality, sam, training
 from .routers import feedback as feedback_router
+from .routers import jobs as jobs_router
+from .routers import team as team_router
+from .services import jobs
 
 FRONTEND = Path(__file__).resolve().parent.parent / "frontend"
 
@@ -23,11 +25,17 @@ except ImportError:                     # pragma: no cover
 
 @contextlib.asynccontextmanager
 async def lifespan(_app):
-    if mcp_server is None:
-        yield
-        return
-    async with mcp_server.lifespan():
-        yield
+    from .services.team import hosting, members
+    if members.enabled():               # the members' app on its own port (YAAP_TEAM=1)
+        hosting.start_server()
+    try:
+        if mcp_server is None:
+            yield
+        else:
+            async with mcp_server.lifespan():
+                yield
+    finally:
+        hosting.stop_server()
 
 
 class ListGzip(GZipMiddleware):
@@ -41,8 +49,9 @@ class ListGzip(GZipMiddleware):
         await self.app(scope, receive, send)
 
 
-app = FastAPI(title="YAAP", version="1.0.0", lifespan=lifespan,
+app = FastAPI(title="YAAP", version="1.0.0", lifespan=lifespan, default_response_class=jsonsafe.SafeJSONResponse,
               description="Yet Another Annotation Platform — local, open, ultralytics-ready.")
+jsonsafe.install(app)                   # NaN / Infinity in a body is refused; a stored one never breaks a reply
 app.add_middleware(ListGzip, minimum_size=1024)
 if mcp_server is not None:
     app.add_middleware(mcp_server.McpGate)
@@ -52,7 +61,7 @@ jobs.fail_interrupted_jobs()
 
 for r in (projects.router, images.router, annotations.router,
           models.router, bootstrap.router, datasets.router, training.router, training.ssh_router,
-          sam.router, jobs_router.router, activity.router, quality.router, feedback_router.router):
+          sam.router, jobs_router.router, activity.router, quality.router, feedback_router.router, team_router.router):
     app.include_router(r)
 
 class NoCacheStatic(StaticFiles):

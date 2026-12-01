@@ -3,7 +3,7 @@ overwrite an image edited meanwhile, "replace existing" never empties an image w
 the model finds nothing, and closing the tab never kills a running job.
 Models are mocked — the fakes below edit the image *during* inference to recreate
 the race."""
-from conftest import make_png_bytes
+from conftest import create_project, make_png_bytes
 
 from backend.db import AutolabelJob, BootstrapRun, SessionLocal
 from backend.services import jobs
@@ -13,10 +13,7 @@ PRED = {"class_name": "cat", "kind": "bbox", "data": {"x": 50, "y": 50, "w": 9, 
 
 
 def _project(client, n=1):
-    pid = client.post("/api/projects", json={"name": "P", "task_type": "detect"}).json()["id"]
-    cid = client.post(f"/api/projects/{pid}/classes", json={"name": "cat"}).json()["id"]
-    files = [("files", (f"a{i}.png", make_png_bytes(100, 100), "image/png")) for i in range(n)]
-    ids = [im["id"] for im in client.post(f"/api/projects/{pid}/images", files=files).json()["created"]]
+    pid, (cid,), ids = create_project(client, n_images=n, color_step=0, filename="a{i}.png")
     return pid, cid, ids
 
 
@@ -158,9 +155,12 @@ def test_coming_back_cancels_a_deferred_shutdown(client):
 def test_jobs_cut_off_by_a_restart_are_marked_failed(client):
     pid, _, _ = _project(client)
     jid = _running_job(pid)
-    owned = _running_job(pid)                               # a Bootstrap round's labeling job
+    owned = _running_job(pid)                               # a Bootstrap round's labeling step
     db = SessionLocal()
-    db.add(BootstrapRun(project_id=pid, status="labeling", autolabel_job_id=owned))
+    run = BootstrapRun(project_id=pid, phase="labeling", autolabel_job_id=owned)
+    db.add(run)
+    db.flush()
+    db.get(AutolabelJob, owned).parent_id = run.id          # …runs in the worker, which outlives a restart
     db.commit()
     db.close()
     jobs.fail_interrupted_jobs()
@@ -268,6 +268,7 @@ def test_outlines_are_compared_by_area_not_by_box():
 
 def test_model_outlines_are_simplified_for_editing():
     import math
+
     from backend.services.inference import simplify_polygon
     circle = [[500 + 200 * math.cos(a / 180 * math.pi), 500 + 200 * math.sin(a / 180 * math.pi)] for a in range(360)]
     pts = simplify_polygon(circle)
@@ -315,3 +316,135 @@ def test_find_all_adds_a_new_class_to_annotated_images_and_keeps_the_rest(client
     assert [a for a in after if a["class_id"] == old] == before          # untouched: same id, data, source
     assert [a["data"]["points"] for a in after if a["class_id"] == new] == [circle]
     assert _image(client, pid, iid)["status"] == "auto"       # new predictions → back to Review
+
+
+def test_a_run_is_one_row_with_one_status(client):
+    """Since the job tables were merged: an auto-label run is its own job-list row (no second row to keep in
+    step), it ends with the list's status words, and a Bootstrap round's steps stay off the list."""
+    from backend.db import Job
+    pid, _, _ = _project(client)
+    jid = _running_job(pid)
+    db = SessionLocal()
+    run = BootstrapRun(project_id=pid)
+    db.add(run); db.flush()
+    db.add(AutolabelJob(project_id=pid, model_name="r1", parent_id=run.id))
+    db.commit()
+    jobs.close_job(db, jid, "done")
+    db.commit()
+    row = db.get(Job, jid)
+    assert isinstance(row, AutolabelJob) and row.job_id == row.id and row.status in ("done", "partial")
+    db.close()
+    listed = client.get(f"/api/projects/{pid}/jobs").json()["jobs"]
+    assert {j["id"] for j in listed} == {jid, run.id}
+    assert client.get(f"/api/projects/{pid}/autolabel/{jid}").json()["status"] == "done"   # the page's words
+
+
+def test_a_second_run_that_writes_labels_is_refused_while_one_is_running(client):
+    """Auto-label, Find-all and Bootstrap take each other's images and share the GPU: one at a time per project."""
+    pid, cid, ids = _project(client, n=2)
+    db = SessionLocal()
+    try:
+        job = jobs.open_job(db, pid, "autolabel", total=2, cls=AutolabelJob, model_name="x")
+        db.commit()
+        job_id = job.id
+    finally:
+        db.close()
+    for url, body in ((f"/api/projects/{pid}/autolabel", {"model_name": "yolo11n.pt"}),
+                      (f"/api/projects/{pid}/sam/find-all", {"mode": "generic", "phrases": ["part"]}),
+                      (f"/api/projects/{pid}/bootstrap", {})):
+        r = client.post(url, json=body)
+        assert r.status_code == 409 and "still running" in r.json()["detail"], (url, r.status_code, r.text)
+    db = SessionLocal()
+    try:
+        db.get(AutolabelJob, job_id).status = "done"
+        db.commit()
+    finally:
+        db.close()
+    r = client.post(f"/api/projects/{pid}/sam/find-all", json={"mode": "generic", "phrases": ["part"]})
+    assert r.status_code != 409
+
+
+def test_find_all_says_which_checked_images_went_back_to_review(client, monkeypatch):
+    from backend.services import sam
+    match = {"polygon": [[5, 5], [105, 5], [105, 105]], "bbox": {"x": 300, "y": 300, "w": 20, "h": 20},
+             "score": 0.9, "label": ""}
+    monkeypatch.setattr(sam, "predict_phrases", lambda path, model, phrases, **k: {p: [match] for p in phrases})
+    pid, cat, dog, iid = _two_class_project(client)
+    _label(client, pid, iid, dog, A)
+    client.patch(f"/api/projects/{pid}/images/{iid}", json={"status": "approved"})
+    jid = client.post(f"/api/projects/{pid}/sam/find-all", json={"class_id": cat, "text": "cat",
+                                                                  "only_unannotated": False}).json()["id"]
+    job = client.get(f"/api/projects/{pid}/autolabel/{jid}").json()
+    assert _image(client, pid, iid)["status"] == "auto" and "was approved, now auto" in job["log"]
+    res = client.get(f"/api/projects/{pid}/jobs/{jid}").json()["result"]
+    assert res["back_to_review"] == {"labeled": 0, "approved": 1}
+
+
+def test_a_cancelled_auto_label_run_is_shown_as_cancelled(client):
+    pid, cid, ids = _project(client, n=1)
+    db = SessionLocal()
+    try:
+        job = jobs.open_job(db, pid, "autolabel", total=5, cls=AutolabelJob, model_name="x")
+        job.processed = 2
+        db.commit()
+        jid = job.id
+        jobs.close_job(db, jid, "cancelled")                 # what the run's loop does when it sees the cancel
+        db.commit()
+    finally:
+        db.close()
+    body = client.get(f"/api/projects/{pid}/autolabel/{jid}").json()
+    assert body["status"] == "cancelled" and body["job_status"] == "cancelled" and body["processed"] == 2
+
+
+def test_boxes_become_outlines_and_a_rollback_brings_the_boxes_back(client, monkeypatch):
+    from backend.services import sam
+    pid, cid, ids = _project(client, n=2)
+    client.patch(f"/api/projects/{pid}", json={})
+    seg = client.post("/api/projects", json={"name": "S", "task_type": "segment"}).json()["id"]
+    c2 = client.post(f"/api/projects/{seg}/classes", json={"name": "dart"}).json()["id"]
+    files = [("files", (f"s{i}.png", make_png_bytes(200, 200, (100 + i * 30, 9, 9)), "image/png")) for i in range(2)]
+    sids = [c["id"] for c in client.post(f"/api/projects/{seg}/images", files=files).json()["created"]]
+    # an import-style box; the project holds boxes because a detect zip was loaded (the API converts a PUT, the importer does too
+    # — so write the box rows directly, as an old project would have them)
+    from backend.db import Annotation
+    db = SessionLocal()
+    try:
+        for iid in sids:
+            db.add(Annotation(image_id=iid, class_id=c2, kind="bbox", data='{"x": 20, "y": 20, "w": 60, "h": 60}', uid=f"b{iid}"))
+        db.add(Annotation(image_id=sids[1], class_id=c2, kind="bbox", data='{"x": 120, "y": 120, "w": 30, "h": 30}', uid="far"))
+        db.commit()
+    finally:
+        db.close()
+    outline = [[22, 22], [78, 22], [78, 78], [22, 78]]
+
+    def fake(path, model, prompt, device="auto", simplify=0.008):          # a mask for the first box only
+        x0, y0, x1, y1 = prompt["box"]
+        if x0 == 20:
+            return [{"polygon": outline, "bbox": {"x": 22, "y": 22, "w": 56, "h": 56}, "score": 0.9, "label": ""}]
+        return []
+    monkeypatch.setattr(sam, "predict", fake)
+    monkeypatch.setattr(jobs, "spawn", lambda fn, *a: fn(*a))
+    assert client.post(f"/api/projects/{pid}/sam/boxes-to-outlines", json={}).status_code == 400          # not a segment project
+    r = client.post(f"/api/projects/{seg}/sam/boxes-to-outlines", json={})
+    assert r.status_code == 200, r.text
+    job = client.get(f"/api/projects/{seg}/jobs/{r.json()['job_id']}").json()
+    assert job["status"] == "done" and job["result"]["converted"] == 2 and job["result"]["kept_as_boxes"] == 1
+    kinds = lambda iid: sorted(a["kind"] for a in client.get(f"/api/projects/{seg}/images/{iid}/annotations").json())   # noqa: E731
+    assert kinds(sids[0]) == ["polygon"] and kinds(sids[1]) == ["bbox", "polygon"]        # the unmatched box stays
+    im = {i["id"]: i for i in client.get(f"/api/projects/{seg}/images").json()}
+    assert im[sids[0]]["status"] == "auto"
+    assert client.post(f"/api/projects/{seg}/jobs/{job['id']}/rollback").status_code == 200
+    assert kinds(sids[0]) == ["bbox"] and kinds(sids[1]) == ["bbox", "bbox"]              # the boxes are back
+    im = {i["id"]: i for i in client.get(f"/api/projects/{seg}/images").json()}
+    assert im[sids[0]]["status"] == "new"                                                 # as before the run (rows inserted directly)
+
+
+def test_a_rectangle_outline_counts_as_a_box_for_boxes_to_outlines():
+    from types import SimpleNamespace as NS
+
+    from backend.services.boxes2masks import as_box
+    rect = NS(kind="polygon", data_obj={"points": [[10, 20], [50, 20], [50, 60], [10, 60]]})
+    assert as_box(rect) == {"x": 10, "y": 20, "w": 40, "h": 40}
+    assert as_box(NS(kind="bbox", data_obj={"x": 1, "y": 2, "w": 3, "h": 4})) == {"x": 1, "y": 2, "w": 3, "h": 4}
+    assert as_box(NS(kind="polygon", data_obj={"points": [[10, 20], [50, 25], [50, 60], [10, 60]]})) is None      # not axis-aligned
+    assert as_box(NS(kind="polygon", data_obj={"points": [[0, 0], [10, 0], [10, 10]]})) is None

@@ -17,12 +17,15 @@ test(async t => {
   const COVER = { stage: "review", who: "person", next_step: "20 image(s) ready for you, 5 to fix — your turn.",
     classes: [{ class_id: 1, class: "cat", state: "covered", labeled_by: "SAM 3 prompt", machine_objects: { "SAM 3 prompt": 3 },
       images_missing_it: null, your_images: 3, your_objects: 3, has_prompts: true }], images: {}, needs_your_labels: [] };
+  const AGENTS = { enabled: false, forced: false, url: "http://127.0.0.1:8811/mcp", token: false, last_seen_seconds: 130, agent: "claude-code" };
   await t.boot({ routes: [
     ["GET", /\/api\/projects$/, () => []],
     ["GET", /\/api\/projects\/1$/, () => PROJECT],
     ["GET", /\/quality\/health$/, () => HEALTH],
     ["GET", /\/quality\/coverage$/, () => COVER],
-    ["GET", /\/activity/, () => [{ id: 1, actor: "agent", kind: "job.done", message: "find_all job 4 done", created_at: "" }]],
+    ["GET", /\/api\/system\/agents$/, () => AGENTS],
+    ["PUT", /\/api\/system\/agents$/, (u, b) => { AGENTS.enabled = !!(b && b.enabled); return AGENTS; }],
+    ["GET", /\/activity/, () => ({ events: [{ id: 1, actor: "agent", kind: "job.done", message: "find_all job 4 done", created_at: "" }], next_before_id: null })],
     ["GET", /\/api\/models/, () => ({ weights: [], pretrained: ["yolo11n.pt"], rtdetr: [], rfdetr_available: false, rfdetr: [] })],
     ["GET", /\/bootstrap$/, () => ({ task: "detect", models: ["yolo11n.pt"], default_model: "yolo11n.pt", labeled: 0,
       background: 0, new: 2, unreviewed: 0, min_labeled: 5, recommended: 10, auto_epochs: 150, next_round: 1,
@@ -34,7 +37,7 @@ test(async t => {
   const q = s => document.querySelector(s), qa = s => [...document.querySelectorAll(s)];
 
   // ── the rail
-  const rail = qa("#rail .rail-btn[data-view]").map(b => b.dataset.view);
+  const rail = qa("#rail .rail-btn[data-view]").filter(b => !b.hidden).map(b => b.dataset.view);   // Team is hidden without YAAP_TEAM=1
   t.check("the rail has the nine items, in order (Project · Label · Ship)",
     rail.join() === "overview,images,classes,annotate,autolabel,review,generate,train,activity", rail.join());
   t.check("Versions and Test model are tabs, not rail items", !rail.includes("versions") && !rail.includes("testmodel"));
@@ -99,8 +102,16 @@ test(async t => {
   q('#alTabs [data-tab="agent"]').click(); await t.sleep(150);
   t.check("the Agent tab is red", q('#alTabs [data-tab="agent"]').classList.contains("tab-red") && !!q(".tab-red-card"));
   t.check("…and warns that pictures may leave the machine", q(".tab-red-card").textContent.includes("pictures may leave your machine"));
-  t.check("…shows the project's command and the next step", q(".tab-red-card pre:last-of-type").textContent.includes("/mcp__yaap__auto_annotate 1") &&
-    q("#alAgentNext").textContent.includes("20 image(s) ready for you"), q("#alAgentNext").textContent);
+  t.check("…shows the next step", q("#alAgentNext").textContent.includes("20 image(s) ready for you"), q("#alAgentNext").textContent);
+  t.check("…a task to copy for this project", q("#agT_auto_annotate").textContent === "/mcp__yaap__auto_annotate 1" &&
+    qa("#agTasks .ag-task").length === 7);
+  t.check("…agents off: the switch offers to turn them on, steps 2–3 are dimmed",
+    q("#agSwitch").textContent.startsWith("Off") && qa("[data-needs-on].ag-off").length === 2, q("#agSwitch").textContent);
+  t.check("…and says who connected last", q("#agSeen").textContent.includes("claude-code") && q("#agSeen").textContent.includes("2 min ago"),
+    q("#agSeen").textContent);
+  q("#agSwitch").click(); await t.sleep(100);
+  t.check("switching on needs no restart: the steps light up", AGENTS.enabled && q("#agSwitch").textContent.startsWith("On") &&
+    qa("[data-needs-on].ag-off").length === 0);
   await t.go("#/p/1/classes", 100); await t.go("#/p/1/autolabel", 300);
   t.check("the chosen tab is remembered", panes().join() === "agent", panes().join());
   // ── Images is also where images are added and datasets move in/out
@@ -111,5 +122,11 @@ test(async t => {
   q("#dsClose").click();
   await t.go("#/p/1/upload", 300);
   t.check("the old #/upload address still lands on Images", !!q("#dz") && !!q("#qcGrid"));
+  // ── a hand-off is for one page only: a stale one never reaches a later page
+  setHandoff("annotate", { imageId: 3 });
+  await t.go("#/p/1/classes", 200);
+  t.check("going somewhere else drops a hand-off meant for Annotate", S.handoff === null, S.handoff);
+  setHandoff("review", { member: "Ana" });
+  t.check("takeHandoff gives it to the page it is for, once", takeHandoff("quickreview").member === "Ana" && takeHandoff("review").member === undefined);
 });
 </script>

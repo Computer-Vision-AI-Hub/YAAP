@@ -6,9 +6,10 @@ from __future__ import annotations
 import json
 
 from ..db import ImageAsset, Job, Project, SessionLocal
-from . import jobs, sam, storage
+from ..log import log
+from . import jobs, sam, status, storage
 
-REFERENCE_STATUSES = ("labeled", "approved")   # a person made or checked these
+REFERENCE_STATUSES = status.PERSON   # a person made or checked these
 MAX_REFERENCE = 12            # images scored per run (each is one SAM encode + one cheap query per phrase)
 MAX_PHRASES_PER_CLASS = 8
 IOU_MATCH = 0.5               # a found box is "right" when it overlaps a labeled one this much
@@ -169,6 +170,7 @@ def run(job_id: int, pid: int):
             jobs.close_job(db, job_id, "cancelled" if jobs.is_cancelled(db, job_id) else "done", result=res)
         db.commit()
     except Exception as e:
+        log.exception("background job failed")
         db.rollback()
         jobs.close_job(db, job_id, "failed", error=f"{type(e).__name__}: {e}")
         db.commit()

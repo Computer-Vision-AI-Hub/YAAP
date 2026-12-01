@@ -7,7 +7,7 @@ inference.predict() is monkeypatched everywhere here: it needs a real model
 loaded (torch/ultralytics), which this suite deliberately doesn't depend on
 — see README's Testing section. Everything around that one call is real.
 """
-from conftest import make_png_bytes
+from conftest import create_project
 
 
 def _fake_predict(model_name, path, task_type, conf, iou, device, db):
@@ -16,10 +16,7 @@ def _fake_predict(model_name, path, task_type, conf, iou, device, db):
 
 
 def _project_with_image(client):
-    pid = client.post("/api/projects", json={"name": "P", "task_type": "detect"}).json()["id"]
-    client.post(f"/api/projects/{pid}/classes", json={"name": "cat"})   # the class _fake_predict returns
-    files = [("files", ("a.png", make_png_bytes(100, 100), "image/png"))]
-    iid = client.post(f"/api/projects/{pid}/images", files=files).json()["created"][0]["id"]
+    pid, _, (iid,) = create_project(client, filename="a.png", color_step=0)   # class "cat": what _fake_predict returns
     return pid, iid
 
 

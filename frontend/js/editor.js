@@ -37,7 +37,7 @@ class Editor {
     this.anns = anns.map(a => ({ ...a }));
     this.sel = -1; this.draft = null; this.poly = null; this.drag = null;
     this.pendingShape = null;
-    this.clearSam(false);
+    this.clearSam(false, true);     // the old image's results were committed before (annotate-save / nav)
     this.fit();
   }
 
@@ -123,7 +123,8 @@ class Editor {
     this.draw();
   }
 
-  clearSam(redraw = true) {
+  clearSam(redraw = true, quiet = false) {
+    if (!quiet && this.samPending.length && this.opts.onSamClear) this.opts.onSamClear(this);   // e.g. keep what a walk labelled
     this.samPts = []; this.samBox = null; this.samPending = []; this._samDown = null;
     this.opts.onSamState && this.opts.onSamState(this);
     if (redraw) this.draw();
@@ -320,15 +321,19 @@ class Editor {
         if (a && a.data.points.length > 3) { a.data.points.splice(this.drag.i, 1); this._dirty(); }
       }
       this.drag = null;
+      if (this._crossingGuard()) { this.draw(); return; }
       this._dropIfUnchanged(this._gesture); this._gesture = false;
       this.draw();
       return;
     }
+    let vertexEdit = false;
     if (this.drag && this.drag.mode !== "pan") {
       this._normalizeSel(this.drag.mode);
       if (this.drag.changed) this._dirty();
+      vertexEdit = this.drag.mode === "vertex";
     }
     this.drag = null;
+    if (vertexEdit && this._crossingGuard()) { this.draw(); return; }
     this._dropIfUnchanged(this._gesture); this._gesture = false;
     this.draw();
   }
@@ -368,7 +373,21 @@ class Editor {
     this.draw();
   }
 
+  // an outline must not cross itself (the server refuses it): a vertex edit that makes it do so is taken back
+  _crossingGuard() {
+    const a = this.anns[this.sel];
+    if (!a || a.kind !== "polygon" || !polyCrosses(a.data.points)) return false;
+    if (this._gesture) { this._gesture = false; this.undo(); this.future = []; this._histChanged(); }
+    this.opts.onNotice && this.opts.onNotice("That would make the outline cross itself — the change was taken back.");
+    return true;
+  }
+
   _closePoly() {
+    if (this.poly && this.poly.length >= 3 && polyCrosses(this.poly)) {
+      this.opts.onNotice && this.opts.onNotice("The outline crosses itself — undo the last point (Ctrl+Z) or press Esc.");
+      this.draw();
+      return;
+    }
     if (this.poly && this.poly.length >= 3) {
       this.pendingShape = { kind: "polygon", data: { points: this.poly },
         anchor: this.poly[this.poly.length - 1] };   // near the last vertex placed
@@ -551,19 +570,19 @@ class Editor {
     const color = cls ? cls.color : "#999";
     ctx.lineWidth = selected ? 2.5 : 1.6;
     ctx.strokeStyle = color;
-    ctx.fillStyle = color + "26";
+    // no fill: a tinted overlay changes the look of the object, and the object's own colour decides its class
 
     if (a.kind === "bbox") {
       const [x, y] = this.toScr(a.data.x, a.data.y);
       const w = a.data.w * this.view.s, h = a.data.h * this.view.s;
-      ctx.fillRect(x, y, w, h); ctx.strokeRect(x, y, w, h);
+      ctx.strokeRect(x, y, w, h);
       if (!hideTag) this._tag(x, y, cls, a, idx);
       if (selected) for (const [, hx, hy] of this._handles(a.data)) this._knob(...this.toScr(hx, hy), color);
     } else if (a.kind === "polygon") {
       const pts = a.data.points.map(p => this.toScr(p[0], p[1]));
       ctx.beginPath();
       pts.forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y));
-      ctx.closePath(); ctx.fill(); ctx.stroke();
+      ctx.closePath(); ctx.stroke();
       if (!hideTag) this._tag(pts[0][0], pts[0][1], cls, a, idx);
       if (selected) pts.forEach(([x, y]) => this._knob(x, y, color));
     }
@@ -629,7 +648,7 @@ class Editor {
 
   _drawSam() {
     const ctx = this.ctx;
-    // pending masks — teal, dashed, breathing fill
+    // pending masks — outline only (dashed until labeled), so the object's own colour stays visible
     for (const r of this.samPending) {
       const pts = r.polygon.map(p => this.toScr(p[0], p[1]));
       ctx.beginPath();
@@ -638,9 +657,8 @@ class Editor {
       const walking = this.samPending.some(q => q.cur);        // class-by-class labeling of a "find all" result
       const col = r.cur ? "#FFD23F" : r.color || (r.off ? "#F0555C" : "#22D3C7");
       ctx.globalAlpha = walking && !r.cur ? (r.color ? 0.9 : 0.4) : 1;
-      ctx.fillStyle = r.cur ? "rgba(255,210,63,.30)" : r.color ? `${r.color}40` : r.off ? "rgba(240,85,92,.06)" : "rgba(34,211,199,.22)"; ctx.fill();
       if (r.cur) { ctx.shadowColor = "#FFD23F"; ctx.shadowBlur = 14; }
-      ctx.setLineDash(r.color && !r.cur ? [] : [6, 4]); ctx.strokeStyle = col; ctx.lineWidth = r.cur ? 4 : 2; ctx.stroke();
+      ctx.setLineDash(r.color && !r.cur ? [] : [6, 4]); ctx.strokeStyle = col; ctx.lineWidth = r.cur ? 4 : 2.5; ctx.stroke();
       ctx.shadowBlur = 0; ctx.setLineDash([]);
       if (r.label || r.score < 1) {
         const [tx, ty] = pts[0];

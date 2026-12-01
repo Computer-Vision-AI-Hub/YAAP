@@ -7,11 +7,15 @@ from sqlalchemy import update
 from sqlalchemy.orm import Session
 
 from ..config import ALLOWED_IMAGE_EXT
-from ..db import Annotation, ImageAsset, Proposal, get_db
+from ..db import Annotation, ImageAsset, ImageScore, Proposal, get_db
 from ..schemas import ImagePatch
+from ..serializers import review_fields, serialize_image
 from ..services import status as status_svc
 from ..services import storage
-from .projects import project_or_404
+from ..services.team import distribute as team_dist
+from ..services.team import locks
+from ..services.team import review as team_review
+from ..web import image_or_404, project_or_404
 
 router = APIRouter(prefix="/api/projects/{pid}/images", tags=["images"])
 
@@ -27,31 +31,11 @@ def clear_splits(pid: int, db: Session = Depends(get_db)):
     return {"cleared": n}
 
 
-def serialize_image(im: ImageAsset) -> dict:
-    model_conf = [a.confidence for a in im.annotations if a.source == "model"]
-    return {"min_conf": min(model_conf) if model_conf else None,
-            "uncertainty": im.score.uncertainty if im.score else None,
-            "proposal_count": len(im.proposals),
-            "id": im.id, "filename": im.filename, "width": im.width, "height": im.height,
-            "status": im.status, "split": im.split,
-            "annotation_count": len(im.annotations), **_review(im)}
-
-
-def _review(im: ImageAsset) -> dict:
-    try:
-        flags = json.loads(im.review_flags or "[]")
-    except ValueError:
-        flags = []
-    return {"review_priority": im.review_priority or 0.0, "review_flags": flags,
-            "review_note": im.review_note or "", "reviewed_by": im.reviewed_by or ""}
-
-
 @router.get("")
 def list_images(pid: int, status: str = "", db: Session = Depends(get_db)):
     """Same fields as serialize_image(), but counted in three grouped queries for the whole project —
     per-image lazy loads made this take 6 s for 5 000 images (~15 000 queries)."""
     from sqlalchemy import case, func
-    from ..db import ImageScore
     project_or_404(db, pid)
     q = db.query(ImageAsset).filter(ImageAsset.project_id == pid)
     if status:
@@ -65,11 +49,13 @@ def list_images(pid: int, status: str = "", db: Session = Depends(get_db)):
     props = dict(db.query(Proposal.image_id, func.count(Proposal.id))
                  .filter(Proposal.image_id.in_(in_project)).group_by(Proposal.image_id))
     unc = dict(db.query(ImageScore.image_id, ImageScore.uncertainty).filter(ImageScore.image_id.in_(in_project)))
-    return [{"min_conf": ann.get(im.id, (0, None))[1], "uncertainty": unc.get(im.id),
+    team = team_dist.assigned_map(db, pid)        # {} unless team mode is in use
+    return [{**({"assigned": team[im.id]} if im.id in team else {}),
+             "min_conf": ann.get(im.id, (0, None))[1], "uncertainty": unc.get(im.id),
              "proposal_count": props.get(im.id, 0),
              "id": im.id, "filename": im.filename, "width": im.width, "height": im.height,
              "status": im.status, "split": im.split, "annotation_count": ann.get(im.id, (0, None))[0],
-             **_review(im)}
+             **review_fields(im)}
             for im in ims]
 
 
@@ -87,7 +73,7 @@ def upload_images(pid: int, files: list[UploadFile], db: Session = Depends(get_d
         raw = f.file.read()
         try:
             name, w, h = storage.save_upload(pid, Path(f.filename).name, raw)
-        except Exception:
+        except ValueError:              # not a readable image; a disk or permission error is not a "skip"
             skipped.append(f.filename)
             continue
         im = ImageAsset(project_id=pid, filename=name, width=w, height=h)
@@ -99,7 +85,7 @@ def upload_images(pid: int, files: list[UploadFile], db: Session = Depends(get_d
 @router.get("/{iid}/proposals")
 def get_proposals(pid: int, iid: int, db: Session = Depends(get_db)):
     """Class-less objects found by SAM's generic search, waiting to be labeled."""
-    im = _img(db, pid, iid)
+    im = image_or_404(db, pid, iid)
     out = []
     for pr in sorted(im.proposals, key=lambda x: -x.score):
         d = json.loads(pr.data or "{}")
@@ -109,7 +95,7 @@ def get_proposals(pid: int, iid: int, db: Session = Depends(get_db)):
 
 @router.delete("/{iid}/proposals")
 def clear_proposals(pid: int, iid: int, db: Session = Depends(get_db)):
-    im = _img(db, pid, iid)
+    im = image_or_404(db, pid, iid)
     db.query(Proposal).filter(Proposal.image_id == im.id).delete()
     db.commit()
     return {"ok": True}
@@ -117,7 +103,7 @@ def clear_proposals(pid: int, iid: int, db: Session = Depends(get_db)):
 
 @router.get("/{iid}/file")
 def image_file(pid: int, iid: int, db: Session = Depends(get_db)):
-    im = _img(db, pid, iid)
+    im = image_or_404(db, pid, iid)
     path = storage.image_path(pid, im.filename)
     if not path.exists():
         raise HTTPException(404, "File missing on disk")
@@ -126,14 +112,14 @@ def image_file(pid: int, iid: int, db: Session = Depends(get_db)):
 
 @router.get("/{iid}/thumb")
 def image_thumb(pid: int, iid: int, db: Session = Depends(get_db)):
-    im = _img(db, pid, iid)
+    im = image_or_404(db, pid, iid)
     t = storage.thumb_path(pid, im.filename)
     return FileResponse(t if t.exists() else storage.image_path(pid, im.filename))
 
 
 @router.patch("/{iid}")
 def patch_image(pid: int, iid: int, body: ImagePatch, db: Session = Depends(get_db)):
-    im = _img(db, pid, iid)
+    im = image_or_404(db, pid, iid)
     if body.expect_annotations is not None:
         # a no-op UPDATE first takes the write lock, so a Bootstrap round can't swap the
         # predictions between this check and the status change
@@ -149,28 +135,26 @@ def patch_image(pid: int, iid: int, body: ImagePatch, db: Session = Depends(get_
             status_svc.set_status(im, body.status, "human")
         except status_svc.StatusError as e:
             db.rollback()
-            raise HTTPException(422, str(e))
+            raise HTTPException(423 if e.code == "IMAGE_ASSIGNED" else 422, str(e))
     if body.split is not None:
         im.split = body.split
     if body.review_note is not None:
         im.review_note = body.review_note
     if body.clear_flags:
         im.review_flags, im.review_priority = "[]", 0.0
+    if body.review_note is not None:            # the note was set after the status: the member must get it too
+        team_review.after_status(db, im)
     db.commit()
     return serialize_image(im)
 
 
 @router.delete("/{iid}")
 def delete_image(pid: int, iid: int, db: Session = Depends(get_db)):
-    im = _img(db, pid, iid)
+    im = image_or_404(db, pid, iid)
+    held = locks.open_assignment(db, im.id)
+    if held is not None:
+        raise HTTPException(423, f"This image is assigned to {held.member.name} — reclaim it before deleting it.")
     storage.image_path(pid, im.filename).unlink(missing_ok=True)
     storage.thumb_path(pid, im.filename).unlink(missing_ok=True)
     db.delete(im); db.commit()
     return {"ok": True}
-
-
-def _img(db: Session, pid: int, iid: int) -> ImageAsset:
-    im = db.get(ImageAsset, iid)
-    if not im or im.project_id != pid:
-        raise HTTPException(404, "Image not found")
-    return im

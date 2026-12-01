@@ -10,6 +10,8 @@ from sqlalchemy import update
 
 from ..config import DATA_DIR
 from ..db import AutolabelJob, BootstrapRun, Event, ImageAsset, Job, SessionLocal, TrainJob, now
+from . import annotations, status
+from .team import locks
 
 LEAVE_MARKER = DATA_DIR / ".leave_at"         # watch-idle.sh stops the stack 60 s after this
 LEAVE_PENDING = DATA_DIR / ".leave_pending"   # tab closed while a job ran: leave once it ends
@@ -92,8 +94,10 @@ def drop_duplicates(new: list[dict], existing: list[dict], max_overlap: float = 
 def claim_image(db, iid: int, seen: str) -> bool:
     """True if the image still has the status the job saw when it picked it. The no-op
     UPDATE takes SQLite's write lock, so this check and the job's writes that follow
-    (until commit) are one atomic step against the editor and Review."""
-    return db.execute(update(ImageAsset).where(ImageAsset.id == iid, ImageAsset.status == seen)
+    (until commit) are one atomic step against the editor and Review. Images assigned to a team
+    member are refused too, so jobs skip them."""
+    return db.execute(update(ImageAsset).where(ImageAsset.id == iid, ImageAsset.status == seen,
+                                               locks.not_locked_clause(ImageAsset.id))
                       .values(status=seen).execution_options(synchronize_session=False)).rowcount == 1
 
 
@@ -121,17 +125,20 @@ def other_tabs(tab: str | None) -> int:
 def busy_reason(db) -> str | None:
     if agent_recently_active():
         return "an agent is connected"
+    from .team import hosting, members
+    if members.enabled() and hosting.is_on(db):       # members may be annotating in their own browsers
+        return "team hosting is on"
     from . import trainer
     for job in db.query(TrainJob).filter(TrainJob.status.in_(["queued", "running"])).all():
         if trainer.refresh_status(db, job).status in ("queued", "running"):   # a dead worker isn't busy
             return "training job active"
     from . import bootstrap
-    for run in db.query(BootstrapRun).filter(BootstrapRun.status.in_(bootstrap.ACTIVE)).all():
-        if bootstrap.refresh(db, run).status in bootstrap.ACTIVE:     # its labeling outlives the TrainJob
+    for run in db.query(BootstrapRun).filter(BootstrapRun.status.in_(ACTIVE)).all():
+        if bootstrap.refresh(db, run).status in ACTIVE:     # its labeling outlives the TrainJob
             return "bootstrap running"
-    if db.query(AutolabelJob).filter(AutolabelJob.status == "running").first():
+    if db.query(AutolabelJob).filter(AutolabelJob.status.in_(ACTIVE)).first():
         return "auto-label job running"
-    if db.query(Job).filter(Job.status.in_(ACTIVE), Job.ref_table == "").first():   # e.g. prompt scoring
+    if db.query(Job).filter(Job.status.in_(ACTIVE), Job.kind == "job").first():   # e.g. prompt scoring
         return "a job is running"
     return None
 
@@ -179,12 +186,9 @@ def fail_interrupted_jobs():
     in its own worker and is checked by bootstrap.refresh() instead."""
     db = SessionLocal()
     try:
-        owned = {r.autolabel_job_id for r in db.query(BootstrapRun).all() if r.autolabel_job_id}
-        for job in db.query(AutolabelJob).filter(AutolabelJob.status == "running").all():
-            if job.id not in owned:
-                job.status, job.error = "failed", "Interrupted — the server stopped while this job ran."
-        for j in db.query(Job).filter(Job.status.in_(ACTIVE), Job.ref_table != "bootstrap_runs",
-                                      Job.ref_table != "train_jobs").all():
+        # training and Bootstrap (and a round's own steps) run in the worker process, which survives this
+        for j in db.query(Job).filter(Job.status.in_(ACTIVE), Job.kind.in_(("job", "autolabel")),
+                                      Job.parent_id.is_(None)).all():
             j.status, j.finished_at = "interrupted", now()
             j.error = "Interrupted — the server stopped while this job ran."
             emit(db, j.project_id, "job.interrupted", f"{j.type} job {j.id} was interrupted by a restart "
@@ -197,12 +201,14 @@ def fail_interrupted_jobs():
         db.close()
 
 
-# ── the unified job list ─────────────────────────────────────────────
-# Auto-label, find-all and Bootstrap keep their own tables (their logs and UI); every run
-# also has a Job row — the one place that knows scope, progress, cancel and rollback.
+# ── the job list ─────────────────────────────────────────────────────
+# Every run is one row in jobs (db.Job); TrainJob, AutolabelJob and BootstrapRun are kinds of it.
 ACTIVE = ("queued", "running")
 FINISHED_OK = ("done", "partial")
 STATES_EVERY = 25         # image_states is rewritten this often (and at the end), not per image
+
+
+# (trainer and bootstrap are imported inside the functions that need them: both import this module.)
 
 
 class JobError(RuntimeError):
@@ -220,6 +226,25 @@ def emit(db, project_id: int, kind: str, message: str, *, job_id: int | None = N
     return ev
 
 
+LABELING_TYPES = ("autolabel", "find_all", "find_proposals", "boxes_to_outlines", "bootstrap")   # the runs that write annotations
+_LABEL = {"autolabel": "An Auto-label run", "find_all": "A Find-all run", "find_proposals": "A Find-all run",
+          "boxes_to_outlines": "A boxes → outlines run",
+          "bootstrap": "A Bootstrap round"}
+
+
+def busy_with(db, project_id: int) -> str | None:
+    """Why no new run that writes annotations may start on this project now — or None. Two of them at once
+    take the same images from each other (the second finds nothing left to label) and share one GPU."""
+    for j in (db.query(Job).filter(Job.project_id == project_id, Job.type.in_(LABELING_TYPES),
+                                   Job.status.in_(ACTIVE)).order_by(Job.id).all()):
+        if j.type == "bootstrap":                   # a round's own status is settled from its training job
+            from . import bootstrap
+            if bootstrap.refresh(db, j).status not in ACTIVE:
+                continue
+        return f"{_LABEL[j.type]} (job {j.id}) is still running on this project — wait for it, or cancel it first."
+    return None
+
+
 def find_by_key(db, project_id: int, request_key: str) -> Job | None:
     if not request_key:
         return None
@@ -228,11 +253,12 @@ def find_by_key(db, project_id: int, request_key: str) -> Job | None:
 
 
 def open_job(db, project_id: int, type: str, *, total: int, params: dict | None = None, actor: str = "human",
-             agent: str = "", request_key: str = "", ref_table: str = "", ref_id: int = 0) -> Job:
-    """Register a run. `total` is its scope, fixed here before anything is processed."""
-    j = Job(project_id=project_id, type=type, status="running", total=total, params=json.dumps(params or {}),
-            actor=actor, agent=agent, request_key=request_key or "", ref_table=ref_table, ref_id=ref_id,
-            started_at=now())
+             agent: str = "", request_key: str = "", cls=Job, **fields) -> Job:
+    """Register a run: a row of `cls` (Job, or AutolabelJob / TrainJob / BootstrapRun with their `fields`).
+    `total` is its scope, fixed here before anything is processed."""
+    j = cls(project_id=project_id, type=type, status=fields.pop("status", "running"), total=total,
+            params=json.dumps(params or {}), actor=actor, agent=agent, request_key=request_key or "",
+            started_at=now(), **fields)
     db.add(j)
     db.flush()
     emit(db, project_id, "job.started", f"{type} job {j.id} started on {total} image(s)", job_id=j.id,
@@ -266,10 +292,13 @@ class Tracker:
 def close_job(db, job_id: int, status: str, *, result: dict | None = None, error: str = "",
               states: dict | None = None):
     """End a run. A run that stopped early but wrote something is "partial", never "done"."""
+    db.flush()                  # the run's own row: keep what the caller set on it (log, counters)
     j = db.get(Job, job_id)
-    if j is None or j.status not in ACTIVE:
+    if j is None:
         return
-    db.refresh(j)
+    db.refresh(j)               # …and see a cancel or a status the worker wrote meanwhile
+    if j.status not in ACTIVE:
+        return
     if status == "done" and j.processed < j.total:
         status = "partial"
     j.status, j.finished_at, j.error = status, now(), error or ""
@@ -282,42 +311,15 @@ def close_job(db, job_id: int, status: str, *, result: dict | None = None, error
 
 
 def sync(db, j: Job) -> Job:
-    """A job that runs in the training worker (Bootstrap, training) reports through its own
-    table; bring the Job row up to date with it."""
-    if j.status not in ACTIVE or j.ref_table not in ("bootstrap_runs", "train_jobs"):
+    """A run in the training worker (training, Bootstrap) can die without saying so: check it is still alive."""
+    if j.status not in ACTIVE:
         return j
-    result = None
-    if j.ref_table == "bootstrap_runs":
+    if isinstance(j, BootstrapRun):
         from . import bootstrap
-        run = db.get(BootstrapRun, j.ref_id)
-        if run is None:
-            status, err, done = "failed", "The Bootstrap round was deleted.", j.processed
-        else:
-            run = bootstrap.refresh(db, run)
-            aj = db.get(AutolabelJob, run.autolabel_job_id) if run.autolabel_job_id else None
-            done = aj.processed if aj else 0
-            if aj and aj.total:
-                j.total = aj.total
-            status = {"done": "done", "failed": "failed", "stopped": "cancelled"}.get(run.status, "running")
-            err = run.error or ""
-            if status == "done":
-                try:
-                    rep = json.loads(run.report or "{}")
-                except ValueError:
-                    rep = {}
-                result = {"round": run.round, "weight_id": run.weight_id, "message": run.message, **rep}
-    else:
+        bootstrap.refresh(db, j)
+    elif isinstance(j, TrainJob):
         from . import trainer
-        tj = db.get(TrainJob, j.ref_id)
-        if tj is None:
-            status, err, done = "failed", "The training job was deleted.", 0
-        else:
-            tj = trainer.refresh_status(db, tj)
-            status = {"done": "done", "failed": "failed", "stopped": "cancelled"}.get(tj.status, "running")
-            err, done = "", (1 if tj.status == "done" else 0)
-    j.processed = done
-    if status != "running":
-        close_job(db, j.id, status, error=err, result=result)
+        trainer.refresh_status(db, j)
     db.commit()
     return j
 
@@ -329,16 +331,12 @@ def cancel(db, j: Job) -> Job:
     if j.status not in ACTIVE:
         raise JobError("JOB_NOT_RUNNING", f"Job {j.id} is already {j.status}.")
     j.cancel_requested = True
-    if j.ref_table == "bootstrap_runs":
+    if isinstance(j, BootstrapRun):
         from . import bootstrap
-        run = db.get(BootstrapRun, j.ref_id)
-        if run is not None:
-            bootstrap.stop(db, run)
-    elif j.ref_table == "train_jobs":
+        bootstrap.stop(db, j)
+    elif isinstance(j, TrainJob):
         from . import trainer
-        tj = db.get(TrainJob, j.ref_id)
-        if tj is not None:
-            trainer.stop(db, tj)
+        trainer.stop(db, j)
     db.commit()
     return sync(db, j)
 
@@ -347,7 +345,6 @@ def rollback(db, j: Job, *, actor: str = "human") -> dict:
     """Undo a finished job's annotations (services.annotations.rollback_job) and put the
     images it touched back to the status they had before — except images where somebody's
     later edits were kept."""
-    from . import annotations
     j = sync(db, j)
     if j.status in ACTIVE:
         raise JobError("JOB_RUNNING", f"Job {j.id} is still running — cancel it first.")
@@ -358,16 +355,19 @@ def rollback(db, j: Job, *, actor: str = "human") -> dict:
     before = json.loads(j.image_states or "{}")
     kept = set(out["kept_image_ids"])
     reset = 0
-    for iid in out["image_ids"]:
+    for iid in list(dict.fromkeys(list(out["image_ids"]) + [int(k) for k in before])):   # + only re-routed by a check
         im = db.get(ImageAsset, iid)
         # reviewed since: its status stands — unless only an agent's rule check moved it
         if im is None or iid in kept or (im.status != "auto" and not (
                 im.status in ("ready", "fix") and im.reviewed_by == "agent")):
             continue
         db.expire(im, ["annotations"])
-        fallback = "labeled" if im.annotations else "new"
-        prev = before.get(str(iid), fallback)
-        im.status = prev if (im.annotations or prev in ("new", "fix")) else "new"
+        restored = status.restore(im, before.get(str(iid), status.LABELED if im.annotations else status.NEW))
+        if restored not in ("fix", "ready"):                 # routed by an earlier check: its reason stays with it
+            from . import checks, quality  # (here: checks imports this module)
+            if (im.review_note or "").startswith(checks.NOTE_PREFIX):
+                im.review_note = ""                          # the rule check's verdict was about outlines that are gone
+            quality.set_flags(im, [f for f in quality.flags_of(im) if f not in checks.CHECK_FLAGS])
         reset += 1
     out["statuses_reset"] = reset
     j.status = "rolled_back"
@@ -382,16 +382,25 @@ def rollback(db, j: Job, *, actor: str = "human") -> dict:
 def serialize_job(j: Job) -> dict:
     iso = lambda d: d.isoformat() if d else None    # noqa: E731
     return {"id": j.id, "project_id": j.project_id, "type": j.type, "status": j.status, "total": j.total,
-            "processed": j.processed, "params": json.loads(j.params or "{}"),
+            "processed": j.processed, "params": _public_params(j),
             "result": json.loads(j.result or "{}"), "error": j.error or "", "actor": j.actor,
             "agent": j.agent or "", "cancel_requested": bool(j.cancel_requested),
-            "ref_table": j.ref_table or "", "ref_id": j.ref_id or 0,
+            "kind": j.kind or "job", "parent_id": j.parent_id,
             "can_rollback": j.status in ("done", "partial", "failed", "cancelled", "interrupted")
                             and j.type in WRITES_ANNOTATIONS,
             "created_at": iso(j.created_at), "started_at": iso(j.started_at), "finished_at": iso(j.finished_at)}
 
 
-WRITES_ANNOTATIONS = ("autolabel", "find_all", "bootstrap", "segment", "pipeline")
+def _public_params(j: Job) -> dict:
+    """What a run was asked to do — without a training run's SSH connection details."""
+    try:
+        p = json.loads(j.params or "{}")
+    except ValueError:
+        return {}
+    return {k: v for k, v in p.items() if k != "ssh"} if isinstance(p, dict) else {}
+
+
+WRITES_ANNOTATIONS = ("autolabel", "find_all", "boxes_to_outlines", "bootstrap", "segment", "pipeline")
 
 
 def serialize_event(e: Event) -> dict:
@@ -403,12 +412,20 @@ def serialize_event(e: Event) -> dict:
 # ── agents ───────────────────────────────────────────────────────────
 AGENT_IDLE_SECONDS = 600.0            # an agent that called a tool this recently counts as present
 _agent_seen = 0.0
+_agent_name = ""
 
 
-def agent_seen():
+def agent_seen(name: str = ""):
     """An MCP tool was called: a headless agent has no browser tab keeping YAAP alive."""
-    global _agent_seen
+    global _agent_seen, _agent_name
     _agent_seen = time.monotonic()
+    if name:
+        _agent_name = name[:64]
+
+
+def agent_last_seen() -> tuple[float, str] | None:
+    """(seconds since an agent last called a tool, its name) — None if none has since YAAP started."""
+    return (time.monotonic() - _agent_seen, _agent_name) if _agent_seen else None
 
 
 def agent_recently_active() -> bool:

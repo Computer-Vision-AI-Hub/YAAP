@@ -1,0 +1,42 @@
+name: check
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      # torch first, from PyTorch's CPU index — the same versions as the Dockerfile (requirements.txt only pins them)
+      - name: Install dependencies
+        run: |
+          pip install torch==2.6.0 torchvision==0.21.0 --index-url https://download.pytorch.org/whl/cpu
+          pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Lint (ruff)
+        run: ruff check .
+
+      - name: Frontend scripts (every file exists, is listed in index.html, parses)
+        run: python3 tools/check_js.py
+
+      - name: Numbers in the docs are current
+        run: python3 tools/doc_counts.py --check
+
+      - name: Backend tests
+        run: python3 -m pytest tests -q -p no:cacheprovider -W ignore
+
+      # the runner has Chrome; the frontend tests drive it headless
+      - name: Frontend tests
+        run: python3 tests/frontend/run.py

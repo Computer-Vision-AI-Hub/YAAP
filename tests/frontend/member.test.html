@@ -1,0 +1,76 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>member</title>
+<script src="harness.js"></script>
+<script>
+// A team member's browser (the members' app): sign in with a key, "Your work", "My images", and the editor's Done.
+test(async t => {
+  const q = s => document.querySelector(s), qa = s => [...document.querySelectorAll(s)];
+  let signedIn = false;
+  const asg = (state, note = "", round = 1) => ({ state, note, round });
+  const IMAGES = [
+    { id: 1, filename: "a.png", width: 100, height: 100, status: "new", annotation_count: 0, proposal_count: 0, assigned: asg("assigned") },
+    { id: 2, filename: "b.png", width: 100, height: 100, status: "fix", annotation_count: 1, proposal_count: 0, assigned: asg("rejected", "USB port is missing") },
+    { id: 3, filename: "c.png", width: 100, height: 100, status: "approved", annotation_count: 1, proposal_count: 0, assigned: asg("submitted") },
+    { id: 4, filename: "d.png", width: 100, height: 100, status: "approved", annotation_count: 2, proposal_count: 0, assigned: asg("approved") },
+  ];
+  const PROJECT = { id: 1, name: "Boards", task_type: "detect", image_count: 4, annotated_count: 2, predicted_count: 0, guidelines: "",
+    counts: { assigned: 1, rejected: 1, submitted: 1, approved: 1 }, classes: [{ id: 1, name: "cat", color: "#f00", order_idx: 0 }] };
+  const sent = { login: [], saves: [], done: [], undone: [], heads: [] };
+  const need = fn => (...a) => signedIn ? fn(...a) : { __status: 401, detail: "Sign in with your key." };
+  const calls = await t.boot({ member: true, routes: [
+    ["POST", /\/team\/login$/, (u, b, o) => { sent.login.push(b); sent.heads.push(o.headers);
+      if (b.key !== "YAAP-GOOD") return { __status: 401, detail: "That key is not valid." }; signedIn = true; return { name: "Ana", color: "#64D2FF" }; }],
+    ["POST", /\/team\/logout$/, () => { signedIn = false; return { ok: true }; }],
+    ["GET", /\/team\/me$/, need(() => ({ name: "Ana", color: "#64D2FF", expires_at: null }))],
+    ["GET", /\/team\/projects$/, need(() => [PROJECT])],
+    ["GET", /\/team\/projects\/1$/, need(() => PROJECT)],
+    ["GET", /\/team\/projects\/1\/images$/, need(() => IMAGES.map(x => ({ ...x })))],
+    ["GET", /\/team\/images\/\d+\/annotations$/, need(() => [])],
+    ["PUT", /\/team\/images\/(\d+)\/annotations$/, (u, b) => { sent.saves.push([u, b]); return { annotations: [], status: "labeled" }; }],
+    ["POST", /\/team\/images\/(\d+)\/done$/, u => { sent.done.push(u); return { status: "approved", assigned: asg("submitted") }; }],
+    ["POST", /\/team\/images\/(\d+)\/undone$/, u => { sent.undone.push(u); return { status: "labeled", assigned: asg("assigned") }; }],
+  ] });
+
+  t.check("not signed in: the key page, no rail", !!q("#mKey") && q("#rail").hidden);
+  q("#mKey").value = "nope"; q("#mGo").click(); await t.sleep(150);
+  t.check("a wrong key shows the reason and stays on the page", !q("#mErr").hidden && q("#mErr").textContent.includes("not valid") && !!q("#mKey"));
+  q("#mKey").value = "YAAP-GOOD"; q("#mGo").click(); await t.sleep(300);
+  t.check("requests carry the header the members' app requires", sent.heads.every(h => h["X-YAAP-Team"] === "1"));
+  t.check("signed in: the member's name and Sign out in the top bar", q("#memberChip")?.textContent.includes("Ana") && !!q("#mOut"));
+  t.check("Your work lists the project with its counts", q(".proj-card")?.textContent.includes("Boards") &&
+    q(".proj-card").textContent.includes("1 to do") && q(".proj-card").textContent.includes("1 need a fix"));
+  t.check("no New project, no delete button", !document.body.textContent.includes("New project") && !q(".proj-card .del"));
+  t.check("nothing of main's API was called", !calls.some(c => c.url.startsWith("/api/")), calls.map(c => c.url).filter(u => u.startsWith("/api/")));
+
+  q(".proj-card").click(); await t.sleep(300);
+  t.check("the rail has only Projects, Images and Annotate", qa("#rail > *").filter(el => !el.hidden).map(el => el.dataset.view || el.id).join() === "homeBtn,images,annotate");
+  t.check("My images opens on Needs fix when something came back", q('#mFilters .primary').dataset.f === "fix" &&
+    qa("#mGrid .img-tile").length === 1 && q("#mGrid").textContent.includes("USB port is missing"));
+  t.check("four filters with counts", qa("#mFilters [data-f]").map(b => b.textContent.replace(/\s+/g, " ").trim()).join("|") === "To do 1|Needs fix 1|Sent 1|Accepted 1");
+
+  q("#mGrid .img-tile").click(); await t.sleep(400);
+  t.check("a tile opens the editor on that image", location.hash === "#/p/1/annotate" && q("#edFn").textContent === "b.png");
+  t.check("the editor walks only images that can still change", q("#imgPos").textContent === "2/3");
+  t.check("main's reason is shown at the top", !q("#edTeamNote").hidden && q("#edTeamNote").textContent.includes("USB port is missing"));
+  t.check("Done instead of Approve, no Reject", q("#edApprove").textContent === "✓ Done" && !q("#edReject"));
+  q("#edApprove").click(); await t.sleep(300);
+  t.check("Done sends the image", sent.done.length === 1 && /\/team\/images\/2\/done$/.test(sent.done[0]), sent.done);
+  t.check("…and the button offers to take it back", q("#edApprove").textContent === "✓ Sent — take back");
+  q("#edApprove").click(); await t.sleep(300);
+  t.check("taking it back", sent.undone.length === 1 && q("#edApprove").textContent === "✓ Done");
+  q("#edExit").click(); await t.sleep(300);
+  t.check("Exit goes back to My images", location.hash === "#/p/1/overview" && !!q("#mGrid"));
+
+  q('#mFilters [data-f="accepted"]').click(); await t.sleep(100);
+  q("#mGrid .img-tile").click(); await t.sleep(150);
+  t.check("an accepted image opens read-only, not in the editor", q("#viewer").open && !q("#edCanvas"));
+  q("#viewerClose").click();
+
+  q("#mOut").click(); await t.sleep(300);
+  t.check("Sign out returns to the key page", !!q("#mKey") && !q("#memberChip"));
+  signedIn = false;
+  location.hash = "#/p/1/images"; await t.sleep(300);
+  t.check("a session that ended (expired or revoked key) lands on the key page with the reason", !!q("#mKey") && q("#mErr").textContent.includes("Sign in"));
+});
+</script>

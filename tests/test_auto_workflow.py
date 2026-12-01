@@ -8,12 +8,12 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from conftest import create_project
 
-from backend.db import ImageAsset, ModelWeight, Project, SessionLocal
+from backend.db import Annotation, ImageAsset, ModelWeight, Project, SessionLocal
 from backend.mcp import tools as T
 from backend.services import annotations as ann_svc
 from backend.services import bootstrap, inference, jobs, trainer
-from conftest import make_png_bytes
 
 BOARD = {"x": 5, "y": 5, "w": 90, "h": 90}
 BATTERY = {"x": 10, "y": 10, "w": 20, "h": 20}
@@ -25,6 +25,15 @@ STRAY = {"x": 1, "y": 97, "w": 2, "h": 2}          # centre outside the board
 @pytest.fixture(autouse=True)
 def _inline_jobs(monkeypatch):
     monkeypatch.setattr(jobs, "spawn", lambda fn, *a: fn(*a))
+
+
+@pytest.fixture(autouse=True)
+def _no_sam(monkeypatch):
+    """fill_missing compares SAM 3 with the model per class (pick_route, the default): SAM finds nothing here unless a
+    test says otherwise, so a class with prompts keeps SAM's objects on a tie and the model adds the rest."""
+    from backend.services import sam
+    monkeypatch.setattr(sam, "predict_phrases", lambda *a, **k: {})
+    monkeypatch.setattr(sam, "release_gpu", lambda: None)
 
 
 @pytest.fixture
@@ -49,12 +58,9 @@ def launch(monkeypatch):
 
 def _project(client, human=12, machine=0):
     """A board with a battery and two USB ports on it, labeled by hand on `human` images."""
-    pid = client.post("/api/projects", json={"name": "UP", "task_type": "detect"}).json()["id"]
-    cids = {n: client.post(f"/api/projects/{pid}/classes", json={"name": n}).json()["id"]
-            for n in ("Board", "Battery", "USB")}
-    files = [("files", (f"{i}.png", make_png_bytes(100, 100, (i * 11 % 255, 9, 9)), "image/png"))
-             for i in range(human + machine)]
-    ids = [c["id"] for c in client.post(f"/api/projects/{pid}/images", files=files).json()["created"]]
+    pid, ids_, ids = create_project(client, name="UP", classes=("Board", "Battery", "USB"), n_images=human + machine,
+                                    color_step=11)
+    cids = dict(zip(("Board", "Battery", "USB"), ids_))
     for iid in ids[:human]:
         client.put(f"/api/projects/{pid}/images/{iid}/annotations", json={"annotations": [
             {"class_id": cids["Board"], "kind": "bbox", "data": BOARD},
@@ -229,7 +235,7 @@ def test_fill_missing_adds_the_class_checks_and_routes(client, monkeypatch, laun
     before = {iid: client.get(f"/api/projects/{pid}/images/{iid}/annotations").json() for iid in rest}
     start = T.start_bootstrap(pid, mode="fill_missing")
     assert start["ok"] and start["data"]["train_images"] == 10 and start["data"]["holdout_images"] == 3
-    assert start["data"]["fill_classes"] == [c["USB"]] and start["data"]["target_images"] == 6
+    assert sorted(start["data"]["fill_classes"]) == sorted(c.values()) and start["data"]["target_images"] == 6   # all: compared
     T.cancel_job(pid, start["data"]["job_id"])
     data, job = _run_fill(pid, wid, request_key="fill-1")
     assert (job["type"], job["status"]) == ("bootstrap", "done")
@@ -259,6 +265,20 @@ def test_fill_missing_adds_the_class_checks_and_routes(client, monkeypatch, laun
     assert rb["removed"] >= 6
     assert _classes_on(client, pid, m0).count(c["USB"]) == 0 and img(m0)["status"] == "auto"
     assert img(m4)["status"] == "ready" and img(m5)["status"] == "new"
+    # the rule check's routing of an image the fill added nothing to goes back too, and its verdict note with it
+    assert img(m3)["status"] == "auto" and img(m3)["review_note"] == ""
+    assert img(m1)["status"] == "auto"                         # the check removed a stray box of the fill: that is not a later edit
+    assert [i for i in (m0, m1, m2, m3, m5) if img(i)["review_note"].startswith("Rule check")] == []
+
+
+def test_a_class_scored_on_too_few_held_out_objects_is_added_but_marked_unverified(client, monkeypatch, launch):
+    monkeypatch.setattr(bootstrap, "MIN_HOLDOUT_OBJECTS", 100)
+    pid, c, human, rest, wid = _fill_setup(client, monkeypatch)
+    data, job = _run_fill(pid, wid)
+    row = job["result"]["classes"]["USB"]
+    assert row["unverified"] and "too few to trust" in row["decision"] and row["f1"] == 1.0
+    assert job["result"]["added_classes"] == ["USB"] and job["result"]["unverified_classes"] == ["USB"]
+    assert "not verified" in client.get(f"/api/projects/{pid}/bootstrap/{data['run_id']}").json()["message"]
 
 
 def test_fill_skips_a_class_that_scores_badly_on_held_out_images(client, monkeypatch, launch):
@@ -286,14 +306,15 @@ def test_fill_trains_on_people_only_and_skips_the_score_below_ten_images(client,
     assert (r3["train_images"], r3["holdout_images"]) == (6, 0)                  # too few to hold any out
 
 
-def test_fill_needs_a_class_to_fill_and_relabel_mode_points_to_fill(client, launch):
+def test_fill_classes_default_and_relabel_mode_points_to_fill(client, launch):
     pid, c, human, rest = _project(client, human=12, machine=2)
     for iid in rest:
         _machine(iid, [(c["Board"], BOARD)])
     for name in c:
         T.set_class_guidelines(pid, c[name], prompts=[name.lower()])
-    e = T.start_bootstrap(pid, mode="fill_missing")["error"]
-    assert e["code"] == "BOOTSTRAP_NOT_READY" and "fill_classes" in e["message"]
+    every = T.start_bootstrap(pid, mode="fill_missing")                # all classes have prompts: all may be filled
+    assert every["ok"] and sorted(every["data"]["fill_classes"]) == sorted(c.values())
+    T.cancel_job(pid, every["data"]["job_id"])
     assert T.start_bootstrap(pid, mode="fill_missing", fill_class_ids=[999])["error"]["code"] == "CLASS_NOT_IN_PROJECT"
     ok = T.start_bootstrap(pid, mode="fill_missing", fill_class_ids=[c["USB"]])
     assert ok["ok"]
@@ -368,3 +389,85 @@ def cov_stage(pid):
 def test_new_tools_are_registered_with_the_right_permissions():
     assert {"get_coverage", "learn_class_rules", "check_images"} <= set(T.TOOLS)
     assert "get_coverage" in T.READ_ONLY and "check_images" not in T.READ_ONLY and "learn_class_rules" not in T.READ_ONLY
+
+
+def test_a_size_rule_catches_an_outline_far_from_the_labeled_ones(client):
+    """With one class the counts say little; the size of the labeled outlines still does (a background mask, a speck)."""
+    pid, (cid,), ids = create_project(client, name="One", classes=("dart",), n_images=14, color_step=11)
+    for iid in ids[:10]:
+        client.put(f"/api/projects/{pid}/images/{iid}/annotations", json={"annotations": [
+            {"class_id": cid, "kind": "bbox", "data": {"x": 10, "y": 10, "w": 10 + iid % 3, "h": 30}}]})
+    good, huge, speck, ok2 = ids[10:]
+    _machine(good, [(cid, {"x": 50, "y": 50, "w": 11, "h": 30})])
+    _machine(huge, [(cid, {"x": 2, "y": 2, "w": 95, "h": 95})])
+    _machine(speck, [(cid, {"x": 50, "y": 50, "w": 2, "h": 2})])
+    _machine(ok2, [(cid, {"x": 5, "y": 5, "w": 12, "h": 28})])
+    rules = T.learn_class_rules(pid)["data"][0]
+    assert rules["area"] and 0 < rules["area"][0] < rules["area"][1] < 0.2
+    out = T.check_images(pid)["data"]
+    assert out["fix"] == 2 and out["ready"] == 2 and out["problems"] == {"odd size dart": 2}
+    img = lambda iid: next(i for i in client.get(f"/api/projects/{pid}/images").json() if i["id"] == iid)    # noqa: E731
+    assert img(huge)["status"] == "fix" and "size far from the labeled ones" in img(huge)["review_note"]
+    assert img(speck)["status"] == "fix" and "size_outlier" in img(speck)["review_flags"]
+    assert img(good)["status"] == "ready" and "With one class only counts and sizes" in img(good)["review_note"]
+    # a hand-written range is validated
+    assert T.set_class_guidelines(pid, cid, rules={"area": [0.9, 0.1]})["ok"] is False
+
+
+def test_fill_missing_fills_every_class_when_all_have_prompts(client, monkeypatch, launch):
+    """SAM 3 had prompts for every class but found them badly (colours): fill_missing used to refuse; now the
+    model may add any class it scores well on, next to SAM's objects."""
+    pid, c, human, rest, wid = _fill_setup(client, monkeypatch)
+    T.set_class_guidelines(pid, c["USB"], prompts=["usb port"])
+    r = T.start_bootstrap(pid, mode="fill_missing")
+    assert r["ok"], r
+    assert sorted(r["data"]["fill_classes"]) == sorted(c.values())
+    T.cancel_job(pid, r["data"]["job_id"])
+    assert T.start_bootstrap(pid, mode="fill_missing", fill_class_ids=[c["USB"]])["data"]["fill_classes"] == [c["USB"]]
+
+
+def test_a_relabel_round_says_it_keeps_sam_predictions_and_can_replace_them(client, monkeypatch, launch):
+    pid, c, human, rest, wid = _fill_setup(client, monkeypatch)            # 4 machine images hold SAM-made boxes
+    db = SessionLocal()
+    try:
+        for a in db.query(Annotation).filter(Annotation.source == "model").all():
+            a.origin = "sam"
+        db.commit()
+    finally:
+        db.close()
+    r = T.start_bootstrap(pid)
+    assert r["ok"] and any("replace_other_tools" in w for w in r["warnings"])
+    kept = r["data"]["target_images"]
+    T.cancel_job(pid, r["data"]["job_id"])
+    r2 = T.start_bootstrap(pid, replace_other_tools=True)
+    assert r2["ok"] and r2["data"]["target_images"] > kept and not any("replace_other_tools" in w for w in (r2.get("warnings") or []))
+
+
+def test_pick_route_keeps_the_better_source_per_class_and_rolls_back(client, monkeypatch, launch):
+    """SAM 3 finds the board well and the battery not at all; the model finds battery and USB. Per class the better
+    source wins: Board stays SAM's, Battery moves to the model (SAM's battery boxes are replaced), USB is added."""
+    from backend.services import sam
+    pid, c, human, rest, wid = _fill_setup(client, monkeypatch)
+    m0 = rest[0]
+    _machine(m0, [], status="auto")
+    usb = lambda box: {"class_name": "USB", "kind": "bbox", "data": box, "confidence": 0.9}   # noqa: E731
+    bat = {"class_name": "Battery", "kind": "bbox", "data": dict(BATTERY), "confidence": 0.9}
+    monkeypatch.setattr(inference, "predict", lambda model, path, task, conf, iou, device, db:
+                        [usb(USB1), usb(USB2), dict(bat)])
+    monkeypatch.setattr(sam, "predict_phrases", lambda path, model, phrases, conf=0.4, device="auto", simplify=0.008:
+                        {"board": [{"bbox": dict(BOARD), "score": 0.9}], "battery": [{"bbox": {"x": 70, "y": 70, "w": 20, "h": 20}, "score": 0.9}]})
+    monkeypatch.setattr(sam, "release_gpu", lambda: None)
+    before = client.get(f"/api/projects/{pid}/images/{m0}/annotations").json()
+    data, job = _run_fill(pid, wid, pick_route=True)
+    assert sorted(data["fill_classes"]) == sorted(c.values())
+    res = job["result"]["classes"]
+    assert (res["Board"]["route"], res["Battery"]["route"], res["USB"]["route"]) == ("sam", "model", "model")
+    assert res["Battery"]["sam_f1"] == 0.0 and res["Battery"]["f1"] == 1.0 and job["result"]["replaced_classes"] == ["Battery"]
+    after = client.get(f"/api/projects/{pid}/images/{m0}/annotations").json()
+    bats = [a for a in after if a["class_id"] == c["Battery"]]
+    assert len(bats) == 1 and bats[0]["origin"] == "bootstrap_fill"                 # SAM's battery replaced, not doubled
+    assert [a["origin"] for a in after if a["class_id"] == c["Board"]] == ["sam"]     # SAM keeps the board
+    assert all(a["source"] == "manual" for h in human for a in client.get(f"/api/projects/{pid}/images/{h}/annotations").json())
+    T.rollback_job(pid, job["id"])
+    back = client.get(f"/api/projects/{pid}/images/{m0}/annotations").json()
+    assert sorted((a["class_id"], a["origin"]) for a in back) == sorted((a["class_id"], a["origin"]) for a in before)

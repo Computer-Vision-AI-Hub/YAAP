@@ -5,29 +5,23 @@ rollback. No model is loaded: inference.predict() is monkeypatched."""
 import datetime as dt
 
 import pytest
+from conftest import create_project, put_annotations
 from sqlalchemy import create_engine, inspect, text
 
 from backend import db as dbmod
-from backend.db import Annotation, AnnotationRevision, ImageAsset, Job, SessionLocal
+from backend.db import Annotation, AnnotationRevision, Job, SessionLocal
 from backend.services import annotations as ann_svc
 from backend.services import jobs, status
-from conftest import make_png_bytes
 
 BOX = {"x": 5, "y": 5, "w": 10, "h": 10}
 
 
 def _project(client, n_images=1, task="detect"):
-    pid = client.post("/api/projects", json={"name": "P", "task_type": task}).json()["id"]
-    cid = client.post(f"/api/projects/{pid}/classes", json={"name": "cat"}).json()["id"]
-    files = [("files", (f"{i}.png", make_png_bytes(100, 100, (i * 20 % 255, 9, 9)), "image/png"))
-             for i in range(n_images)]
-    iids = [c["id"] for c in client.post(f"/api/projects/{pid}/images", files=files).json()["created"]] \
-        if files else []
+    pid, (cid,), iids = create_project(client, n_images=n_images, task=task)
     return pid, cid, iids
 
 
-def _put(client, pid, iid, anns, **kw):
-    return client.put(f"/api/projects/{pid}/images/{iid}/annotations", json={"annotations": anns, **kw})
+_put = put_annotations
 
 
 def _fake_predict(model_name, path, task_type, conf, iou, device, db):
@@ -228,7 +222,7 @@ def test_an_autolabel_run_is_a_job_with_scope_and_events(client, monkeypatch):
     assert (j["type"], j["status"], j["total"], j["processed"]) == ("autolabel", "done", 3, 3)
     assert j["result"]["images_labeled"] == 3 and j["can_rollback"] and j["actor"] == "human"
     kinds = [e["kind"] for e in client.get(f"/api/projects/{pid}/activity").json()["events"]]
-    assert kinds == ["job.done", "job.started"]
+    assert [k for k in kinds if k != "model.download"] == ["job.done", "job.started"]   # (+ a note when the model is fetched)
     assert client.get(f"/api/projects/{pid}/jobs").json()["total"] == 1
 
 

@@ -4,11 +4,10 @@ real MCP over HTTP to /mcp and are skipped when the SDK isn't installed."""
 import json
 
 import pytest
+from conftest import create_project, make_png_bytes
 
-from backend.db import SessionLocal
 from backend.mcp import tools as T
 from backend.services import jobs
-from conftest import make_png_bytes
 
 BOX = {"x": 5, "y": 5, "w": 10, "h": 10}
 
@@ -24,11 +23,7 @@ def _fake_predict(model_name, path, task_type, conf, iou, device, db):
 
 
 def _project(client, n_images=2, name="P"):
-    pid = client.post("/api/projects", json={"name": name, "task_type": "detect"}).json()["id"]
-    cid = client.post(f"/api/projects/{pid}/classes", json={"name": "vehicle"}).json()["id"]
-    files = [("files", (f"{i}.png", make_png_bytes(100, 100, (i * 20 % 255, 9, 9)), "image/png"))
-             for i in range(n_images)]
-    iids = [c["id"] for c in client.post(f"/api/projects/{pid}/images", files=files).json()["created"]] if files else []
+    pid, (cid,), iids = create_project(client, name=name, classes=("vehicle",), n_images=n_images)
     return pid, cid, iids
 
 
@@ -347,10 +342,39 @@ def test_mcp_is_off_unless_enabled(client, monkeypatch):
     from fastapi.testclient import TestClient
 
     from backend.app import app
+    from backend.services import agents
+    monkeypatch.delenv("YAAP_MCP", raising=False)
+    agents.set_on(False)
+    with TestClient(app) as c:
+        r = _rpc(c, "tools/list")
+        assert r.status_code == 403 and "Auto-label → Agent" in r.json()["error"]
+        assert c.get("/api/projects").status_code == 200           # the GUI works exactly as before
+
+
+@needs_sdk
+def test_agents_are_switched_on_and_off_in_the_app_without_a_restart(client, monkeypatch):
+    """Auto-label → Agent: the switch takes effect at once; the status says who used YAAP and when."""
+    from fastapi.testclient import TestClient
+
+    from backend.app import app
     monkeypatch.delenv("YAAP_MCP", raising=False)
     with TestClient(app) as c:
-        assert _rpc(c, "tools/list").status_code in (404, 405)
-        assert c.get("/api/projects").status_code == 200           # the GUI works exactly as before
+        c.put("/api/system/agents", json={"enabled": False})
+        st = c.get("/api/system/agents").json()
+        assert st["enabled"] is False and st["forced"] is False and st["url"].endswith("/mcp")
+        assert _rpc(c, "tools/list").status_code == 403
+        assert c.put("/api/system/agents", json={"enabled": True}).json()["enabled"] is True
+        _rpc(c, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "claude-code", "version": "2"}})
+        assert len(_rpc(c, "tools/list").json()["result"]["tools"]) == len(T.TOOLS)
+        _rpc(c, "tools/call", {"name": "list_projects", "arguments": {}})
+        st = c.get("/api/system/agents").json()
+        assert st["last_seen_seconds"] is not None and st["last_seen_seconds"] < 5 and st["agent"]
+        c.put("/api/system/agents", json={"enabled": False})
+        assert _rpc(c, "tools/list").status_code == 403                # off again, at once
+    monkeypatch.setenv("YAAP_MCP", "1")                                 # the environment keeps them on
+    with TestClient(app) as c:
+        st = c.get("/api/system/agents").json()
+        assert st["enabled"] is True and st["forced"] is True
 
 
 @needs_sdk

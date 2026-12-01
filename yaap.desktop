@@ -6,3 +6,12 @@ Exec=/home/istrazivac/LukaSiktar/YAAP/launch.sh
 Icon=/home/istrazivac/LukaSiktar/YAAP/frontend/img/yaap-logo.png
 Terminal=false
 Categories=Development;Graphics;
+Actions=team;stop;
+
+[Desktop Action team]
+Name=Start with team mode
+Exec=sh -c "/home/istrazivac/LukaSiktar/YAAP/yaap-team.sh && xdg-open http://127.0.0.1:8811"
+
+[Desktop Action stop]
+Name=Stop YAAP
+Exec=sh -c "cd /home/istrazivac/LukaSiktar/YAAP && docker compose down"

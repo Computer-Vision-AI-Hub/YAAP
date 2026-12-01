@@ -2,8 +2,7 @@
 
 What every part of YAAP does, in one place to look things up: architecture, the backend (routers, services, database),
 the frontend, image statuses, the agent (MCP) interface, REST endpoints, limits and gotchas.
-For *how to use* YAAP see [USAGE.md](USAGE.md); to install and run it see [README.md](README.md); what every test
-checks is in [TESTS.md](TESTS.md).
+For *how to use* YAAP see [USAGE.md](USAGE.md); to install and run it see [README.md](README.md).
 
 YAAP (Yet Another Annotation Platform) is a local, self-hosted image annotation tool by ComputerVisionAIHub: one
 FastAPI process, one SQLite file, static HTML/CSS/vanilla-JS frontend, and Ultralytics for every model-backed feature.
@@ -27,7 +26,7 @@ container.
 │  ├─ api.js   (fetch client) │        │                                        │
 │  ├─ editor.js (canvas)      │        │  routers/  — one file per resource     │
 │  └─ app.js   (hash router,  │        │  services/ — business logic, no HTTP   │
-│      all views)             │        │  db.py     — SQLAlchemy models         │
+│      all views)             │        │  models.py — the tables (db.py: engine)│
 │  yaap.css (design tokens)   │        │  schemas.py — Pydantic I/O contracts   │
 └─────────────────────────────┘        └──────────────┬─────────────────────────┘
                                                         │
@@ -58,9 +57,13 @@ pending one-off migrations (§3.3).
 ```
 YAAP/
 ├─ backend/
-│  ├─ app.py               FastAPI app: router registration, /mcp (when YAAP_MCP=1), static mount, "/"
+│  ├─ app.py               FastAPI app: router registration, /mcp (answers while agents are on), static mount, "/"
 │  ├─ config.py            All paths (DATA_DIR, PROJECTS_DIR, MODELS_DIR, SEG_MODELS_DIR)
-│  ├─ db.py                SQLAlchemy engine/session, all table models, MIGRATIONS
+│  ├─ db.py                SQLAlchemy engine/session, init_db(); re-exports the tables
+│  ├─ models.py            every table (one class each)
+│  ├─ migrations.py        upgrades of older databases: add_missing_columns + MIGRATIONS
+│  ├─ web.py / serializers.py  shared HTTP helpers and answer shapes (see §3.5)
+│  ├─ log.py / runtime.py  the "yaap" logger; the list of in-memory state, with reset()
 │  ├─ schemas.py           Pydantic request bodies (validation only, no ORM coupling)
 │  ├─ routers/             One FastAPI router per resource — thin HTTP glue
 │  │  ├─ projects.py       projects + classes CRUD (+ PATCH project: guidelines, settings; class guidelines, rules)
@@ -98,7 +101,8 @@ YAAP/
 │  │  ├─ jobs.py           unified jobs + events, cancel, rollback, safe writes, idle shutdown
 │  │  └─ cleanup.py        Deleting a project and everything it owns
 │  └─ mcp/                 The agent interface
-│     ├─ tools.py          the 33 tools, as plain functions over the services (no MCP SDK needed to test them)
+│     ├─ tools/            the <!-- count:agent-tools -->33<!-- /count --> tools, as plain functions over the services (no MCP SDK needed to test them):
+│     │                    base.py (envelope, @tool, id checks) · read.py · labeling.py · edits.py
 │     ├─ server.py         registers them with the MCP SDK (v2 `MCPServer`), serves /mcp, Host/Origin/token checks
 │     ├─ prompts.py        server instructions + the 7 workflow prompts
 │     └─ stdio.py          `python -m backend.mcp.stdio` for bare-Python installs
@@ -110,18 +114,28 @@ YAAP/
 │  └─ js/
 │     ├─ api.js            Thin fetch wrappers, one function per endpoint
 │     ├─ editor.js          Editor class: canvas drawing, tools, pan/zoom, SAM prompt state
-│     └─ app.js             Hash router + every view (one view = one function), pager helper
+│     ├─ app.js             Shell: helpers ($, esc, toast), state S, hand-offs, router, projects page, dialogs
+│     ├─ shared/            paging.js (50-per-page pager) · shapes.js (box geometry, SVG drawing of annotations)
+│     ├─ views/             one file per page: overview, images, review, classes, activity, annotate, autolabel,
+│     │                     generate, versions, train, testmodel. The two big ones are split into parts:
+│     │                     annotate-{save,side,decisions,walk,sam,nav}.js and review-{viewer,decide}.js
+│     ├─ team.js            Team mode, main's pages (Members, Distribute)
+│     └─ member.js          Team mode, a member's browser (loaded only by the members' app)
 │
 ├─ integrations/            Claude Code plugin (plugin.json, .mcp.json, skill, commands) + AGENTS.md
-├─ tests/                   pytest backend tests + tests/frontend/ headless-Chrome UI tests (see TESTS.md)
+├─ tests/                   pytest backend tests + tests/frontend/ headless-Chrome UI tests
 ├─ data/                    Bind-mounted; DB + per-project images/thumbs/versions
 ├─ seg_models/               Bind-mounted; dedicated SAM weights directory
-├─ README.md  USAGE.md  FUNCTIONS.md  TESTS.md  AGENTIC_CHANGES.md  CONTRIBUTING.md
+├─ README.md  USAGE.md  FUNCTIONS.md  CONTRIBUTING.md   (notes/: internal working notes)
 ├─ Dockerfile               cpu + gpu build targets, non-root "yaap" user; torch in its own cached layer
 ├─ docker-compose.yml       yaap (gpu) + yaap-cpu services, volumes, PRELOAD_MODELS, YAAP_MCP, YAAP_MCP_TOKEN
 ├─ entrypoint.sh            Runs as root: chown bind mounts, then drops to "yaap" user
 ├─ start.sh                 Runs as "yaap": optional weight preload, then uvicorn
-├─ requirements.txt         Deps (torch is installed separately, before this file, for the CPU/GPU wheel)
+├─ requirements.txt         Deps, exact versions (torch is installed separately, before this file, for the CPU/GPU wheel)
+├─ requirements-dev.txt     pytest, httpx, ruff — to test and lint (CI and tools/check.sh)
+├─ ruff.toml                lint rules (E9, F, I); no formatter
+├─ tools/                   check.sh (everything), check_js.py (every frontend script exists, is listed, parses),
+│                           doc_counts.py (fills the test / tool counts in the docs)
 └─ run.py                   Bare-metal entry point: `python run.py` → 127.0.0.1:8811
 ```
 
@@ -137,7 +151,7 @@ was running as failed — they ran in-process and died with it), registers every
 (including `training.ssh_router` and `bootstrap.router`), mounts `frontend/` at `/static`
 through `NoCacheStatic` (sends `Cache-Control: no-cache`, so browsers revalidate UI files
 after an update), and serves `frontend/index.html` at `/`.
-It gzips only the image list (`GET /api/projects/{id}/images`, about 4 MB for 12,000 images, a tenth of that compressed) and the UI's own files (`ListGzip`) — downloads and the agent endpoint are left alone. When `YAAP_MCP=1` it also mounts the agent endpoint at `/mcp` behind the `McpGate` middleware (Host / Origin / token
+It gzips only the image list (`GET /api/projects/{id}/images`, about 4 MB for 12,000 images, a tenth of that compressed) and the UI's own files (`ListGzip`) — downloads and the agent endpoint are left alone. It also serves the agent endpoint at `/mcp` behind the `McpGate` middleware (refusing calls while agents are off) (Host / Origin / token
 checks, §9) and runs the MCP session manager in the app's lifespan. That's all there is — no user accounts, no
 CORS (this is a single-user, localhost-only tool by design; `docker-compose.yml` binds `127.0.0.1:8811` specifically
 to keep it off the network).
@@ -160,7 +174,7 @@ in the Auto-label/Train dropdowns; `RFDETR_VARIANTS` lists the two optional RF-D
 which need nothing extra — `ultralytics.RTDETR` ships inside the `ultralytics` package
 already required for YOLO, and is always available.
 
-### 3.3 `db.py` — the whole schema, fourteen tables
+### 3.3 `models.py` / `db.py` — the schema
 
 SQLite via SQLAlchemy 2.0, one global `engine`/`SessionLocal`. `get_db()` is the FastAPI
 dependency every router uses (`Depends(get_db)`), a generator yielding a `Session` and
@@ -178,11 +192,9 @@ skip (and log) a single image whose write still fails, instead of ending the who
 | `Annotation` | one shape on one image | `kind`: `bbox`\|`polygon`\|`classification`; `data` is a JSON string (`{x,y,w,h}` for bbox, `{points:[[x,y]…]}` for polygon, `{}` for classification); `source`: `manual`\|`model`; `confidence`; `origin`: which tool made a model annotation (`sam`\|`autolabel`\|`bootstrap`, `""` = a person or older rows) |
 | `DatasetVersion` | a frozen, generated snapshot | `config` (the full `VersionCreate` body, JSON), `stats` (output of `exporter.generate()`), `status`: `building`\|`ready`\|`failed` |
 | `ModelWeight` | an uploaded or trained `.pt` | `project_id` nullable = global weight available to all projects; `source`: `uploaded`\|`trained` |
-| `TrainJob` | one training run | `pid` (OS process id of the local worker, used to `stop()`/`refresh_status()`), `status`: `queued`\|`running`\|`done`\|`failed`\|`stopped`, `weights_path` (best.pt once done), `params` (JSON: hyperparameters, plus `mode:"ssh"` + a settings snapshot for SSH runs, or `bootstrap_run`/`bootstrap_round` for Bootstrap — those have `version_id=0`, they train on their own temporary set) |
-| `AutolabelJob` | one background job: auto-label, SAM find-all, generic find-all, uncertainty ranking, or a Bootstrap labeling pass | `status`: `running`\|`done`\|`failed`, `total`/`processed`/`images_labeled`/`annotations_added`, `log`, `skipped` and `labeled_image_ids` (JSON lists), `error` |
+| `Job` and its kinds | every run is **one row** in `jobs` (single-table inheritance on `kind`): `TrainJob` (version_id, model_arch, `pid`, `log_path`, `weights_path`, `run_key` — its folder under `data/runs`), `AutolabelJob` (auto-label, find-all, ranking: `model_name`, counters, `skipped`, `labeled_image_ids`, `log`), `BootstrapRun` (`round`, `phase` training/labeling, `config`, epochs, step ids, `report`). One `status` for all: queued · running · done · partial · failed · cancelled · interrupted · rolled_back. A Bootstrap round's training and labeling steps are rows with `parent_id` = the round, kept off the job list. Pages that used other words get them from their serializer (Train: cancelled → "stopped"; Bootstrap: the phase while running) |
 | `ImageScore` | active-learning uncertainty of one image | `image_id` (unique), `uncertainty` 0 (sure) … 1 (torn), `model_name`; deleted with its image |
 | `Proposal` | a class-less object outline from generic "find all", waiting for a class | `data` = `{"polygon": [...], "bbox": {...}}`, `score`; becomes a normal `Annotation` once labeled in the editor; deleted with its image |
-| `BootstrapRun` | one Bootstrap round (§3.6 `bootstrap.py`) | `round`, `status`: `training`\|`labeling`\|`done`\|`failed`\|`stopped`, `config` (request + the class-name → id map at start), `train_job_id`, `autolabel_job_id`, `weight_id`, `epoch`/`epochs`, `train_images`/`target_images`, `message`, `error` |
 
 `Annotation.data_obj` is a convenience property that lazily `json.loads`es `data`.
 
@@ -198,7 +210,7 @@ annotations a uid):
 | `ImageAsset` + `review_priority`, `review_flags`, `review_note`, `reviewed_by` | what the checks and agents say about an image |
 | `LabelClass` + `description`, `prompts`, `min_size_px`, `exemplars`, `rules` | class guidelines; `prompts` are the SAM 3 phrases find-all uses; `rules` is JSON `{count:[min,max], required, inside, learned_from, images_with, present_rate}` (§3.6 `rules.py`) |
 | `Project` + `guidelines`, `settings` | project guidelines text; policy overrides as JSON (§3.6 `settings.py`) |
-| `AutolabelJob`, `BootstrapRun` + `job_id` (and `BootstrapRun.report`) | link to the unified `Job`; `report` holds a fill run's per-class held-out scores and routing result |
+| (migration 4) | `train_jobs`, `autolabel_jobs` and `bootstrap_runs` were merged into `jobs`; the old tables stay in old databases, unused, as a backup |
 
 **Schema upgrades.** `init_db()` (run by the server at startup and by every training
 worker) brings any existing `yaap.db` up to date in one transaction:
@@ -234,7 +246,7 @@ hand-rolls its own `serialize_*()` dict instead — see below). Notable ones:
 - `BootstrapRequest` — base model (empty = `yolo11n` for the task), `epochs` (0 = auto),
   `imgsz`, `conf`, `iou`, `device`, `refresh_unreviewed`.
 - `BootstrapRequest.mode` — `relabel` (default) or `fill_missing`, with `fill_classes`, `min_f1` (0.5), `holdout` (true),
-  `auto_check` (true), `max_overlap`.
+  `auto_check` (true), `max_overlap`, `pick_route` (true: per class, SAM 3 vs the model on the same held-out images).
 - `AnnotationIn.uid` — the editor sends each annotation's uid, so a save is a diff, not delete-all.
 - `ClassUpdate` carries the guideline fields (`description`, `prompts`, `min_size_px`, `exemplars`) and `rules`;
   `ProjectUpdate` carries `guidelines` and `settings`; `ScoreRequest`, `RestoreRequest`, `FindAllRequest`/`FindTarget`
@@ -242,396 +254,216 @@ hand-rolls its own `serialize_*()` dict instead — see below). Notable ones:
 
 ### 3.5 Routers — thin HTTP layer
 
-Every router follows the same shape: parse path params, load the row (`project_or_404` /
-`_img` helpers), delegate to a service function, catch the service's domain exception
-(`RuntimeError`, `ValueError`, `SamError`, `InferenceError`) and turn it into an
-`HTTPException` with a human-readable message, return a plain dict (FastAPI JSON-encodes
-it). None of the routers talk to the ORM beyond simple lookups — all real logic lives in
-`services/`.
+Every router parses path params, loads the row (`project_or_404` / `image_or_404`), delegates to a service, turns the
+service's domain exception (`RuntimeError`, `ValueError`, `SamError`, `InferenceError`, …) into an `HTTPException` with a
+readable message, and returns a plain dict. They never talk to the ORM beyond lookups, and **never import from each
+other**. What several share lives one level up:
 
-- **`projects.py`** — also defines `PALETTE` (10 hex colors auto-assigned to new classes)
-  and the shared `project_or_404()` helper imported by almost every other router.
-  `serialize_projects()` computes the counts on the fly in a fixed number of SQL queries:
-  `annotated_count` = images a person has done or checked (status `labeled` or `approved`; an approved image with no boxes is a checked-empty one), `predicted_count` = model output nobody has reviewed yet (`auto`, `ready`); rejected images count as neither. Deleting a project goes through
-  `cleanup.delete_project()` (§3.6), not a bare ORM delete.
-- **`images.py`** — the image list (`GET …/images`) counts annotations, the lowest model confidence, proposals and
-  uncertainty in grouped queries for the whole project (0.2 s for 5 000 images; per-image loads took 6 s). Upload,
-  zip import and weight upload are plain `def` endpoints (FastAPI runs them in worker threads): as `async def` their
-  synchronous work froze every other request until they finished; the import reads the zip from the upload's
-  temporary file instead of memory (5 000 images: 391 MiB instead of 1.4 GB).
-  Upload accepts a `list[UploadFile]`; unsupported extensions go to
-  `skipped` rather than erroring the whole batch. `_img()` is the per-image
-  ownership-check helper reused by `annotations.py` and `sam.py`. `serialize_image()` also
-  reports `min_conf` (lowest model confidence on the image), `uncertainty` (active-learning
-  score) and `proposal_count`; `GET`/`DELETE /{iid}/proposals` serve the generic find-all
-  outlines. `PATCH` with `expect_annotations` first takes SQLite's write lock (a no-op
-  UPDATE), then compares the annotation ids, so a background job can't swap an image's
-  predictions between the check and the status change.
-- **`annotations.py`** — the editor's autosave is a single `PUT` with the image's **full annotation set**, which the
-  server **diffs by uid** (`services/annotations.save_set`): unchanged annotations keep their ids, only real changes
-  create revisions, and rapid autosaves of one annotation by a person are coalesced into one revision (600 s window).
-  It sets the image to `labeled` through `status.set_status` (`new` if the set is empty).
-  Geometry is validated (`AnnotationIn`: a bbox needs finite x/y and w, h > 0, a polygon ≥ 3 points → 422), and the
-  kind must fit the project: a classify image holds at most one `classification` tag, detect/segment images none.
-  With `expect_ids` (the ids the editor last loaded/saved) the PUT takes the write lock and answers **409**
-  if the image now holds other annotations — a job wrote predictions or another tab saved — and the editor
-  merges instead of silently deleting them. Annotations of a class deleted meanwhile are dropped (reported as
-  `dropped_unknown_class`). The response lists the annotations in the order they were sent. `GET …/history` returns
-  the revisions (optionally of one uid); `POST …/restore` brings back a revision or a whole earlier state.
-- **`models.py`** — `/api/models` lists three sources merged into one dropdown: DB-stored
-  `ModelWeight` rows (project-specific + global), `PRETRAINED_MODELS` aliases (Ultralytics
-  downloads these on first use), and RF-DETR variants if the `rfdetr` package is
-  installed. `/autolabel` is the heaviest endpoint, and runs as a background job (an
-  `AutolabelJob` row tracks `status`/`processed`/`total`/`log`, polled by the UI) rather
-  than blocking the request — for each image it calls `inference.predict()`, optionally
-  auto-creates missing classes (matched **by name**, same pattern reused in
-  `importer.py`), and marks touched images `status="auto"` (not `"ready"` —
-  that would skip human review entirely). `/autolabel/{jid}/preview` returns exactly the
-  images that job touched, with their new annotations, for the preview-grid the UI shows
-  once the job finishes; approving there (per-image or in bulk) is what actually promotes
-  an image to `status="review"`, via the ordinary `PATCH .../images/{iid}` endpoint.
-  Three safety rules in `_run_autolabel()`: new boxes go through `jobs.drop_duplicates()` (one box per
-  object, an existing box always wins — `InferenceRequest.max_overlap`); an image is written only if its status is still
-  what the job saw when it started (`jobs.claim_image()`, §3.6) — so an image you label,
-  approve or reject meanwhile is left alone — and **"replace existing" deletes old
-  annotations only when there are new ones to put in their place**; if the model finds
-  nothing (or only classes the project doesn't have) the image keeps its annotations and
-  status. `POST /projects/{pid}/active-learning/score` runs the uncertainty ranking as
-  another `AutolabelJob` (writes `ImageScore` rows, no annotations) over every image nobody
-  has checked yet — unannotated, or holding only unreviewed predictions (`auto`, `ready`), which after a Bootstrap round or find-all is almost all of them. `GET
-  /projects/{pid}/active-learning` reports its state. `/system/leaving` and `/system/here`
-  are the idle-shutdown handshake (§3.6 `jobs.py`).
-- **`sam.py`** — `GET /api/sam/models` (static capability list), `POST /api/sam/warmup`
-  (loads both SAM 3 copies ahead of the first click), and `POST
-  /projects/{pid}/images/{iid}/sam`: a `point`/`box` prompt → candidate masks, or an
-  `exemplar` box → every similar object in that image (the editor's `E`). Stateless — the
-  frontend accumulates click history and resends the full point/box set on every prompt.
-  `POST /projects/{pid}/sam/find-all` runs over the dataset as an `AutolabelJob`: in
-  `classes` mode each ticked class has a text phrase, matches become `model` annotations
-  (`auto`), the same object hit by two phrases is kept once (higher score wins)
-  and objects already annotated with that class are skipped; in `generic` mode generic
-  nouns outline every object and the results are stored as class-less `Proposal` rows.
-  Like auto-label, it writes an image only if nobody changed it meanwhile.
-- **`datasets.py`** — the biggest router: augmentation preview (single contact-sheet
-  JPEG, no zip), the "just pack what I have" raw export, dataset import, project-to-project
-  merge, and the versioned Generate pipeline (`POST /versions` kicks off
-  `_build_version()` as a FastAPI `BackgroundTasks` job — the HTTP response returns
-  immediately with `status="building"`, and the frontend polls `GET /versions` every 3s
-  until it flips to `ready`/`failed`). `GET /versions/{vid}/health` computes the health
-  statistics from the exported files (`services/health.py`) and caches them in the
-  version's `stats`; `?refresh=true` recomputes.
-- **`training.py`** — starts `trainer.start()`, which spawns a **separate OS process**
-  (not a background task) so a crash or `SIGTERM` can't take the web server down with it,
-  and so `stop()` can kill it by PID group. Jobs report `mode` (`local`/`ssh`),
-  `ssh_host` and `bootstrap_round`; `DELETE /train/{jid}?remote=true` also removes an SSH
-  job's folder on the remote machine. A second router, `ssh_router`
-  (`/api/training/ssh/settings` GET/PUT, `/api/training/ssh/test` POST), holds the SSH
-  settings and the connection test.
-- *Moved logic:* the loops that used to live in `models.py` (auto-label, ranking) and `sam.py` (find-all) are now in
-  `services/autolabel.py` and `services/findall.py`; those routers validate and start them (names such as
-  `_run_autolabel` remain as aliases). The behaviours described in these bullets are unchanged.
-- **`bootstrap.py`** — `GET /projects/{pid}/bootstrap` (counts for the card + the last
-  round), `POST` (start a round; 400 with a readable reason if it can't, 409 while another
-  round runs), `GET /{bid}` (progress, with the labeling `AutolabelJob` nested and
-  `to_review` = this round's images still waiting in Review), `POST /{bid}/stop`. The body takes `mode:
-  "fill_missing"` (§3.6).
-- **`jobs.py`** — `GET /projects/{pid}/jobs` (the unified list, filter by `status` / `type`, paged), `GET …/jobs/{id}`,
-  `POST …/{id}/cancel`, `POST …/{id}/rollback`.
-- **`activity.py`** — `GET /projects/{pid}/activity` (the event feed, newest first; `job_id`, `actor`, `before_id` filters).
-- **`quality.py`** — `GET …/quality/health`, `POST …/quality/validate`, `GET …/quality/queue`, `GET …/quality/coverage`,
-  `POST …/quality/check`, `POST …/quality/rules/learn`.
-- **`feedback.py`** — `GET`/`POST /projects/{pid}/feedback`: per-class corrections people made to machine output, and
-  their typed remarks.
+- **`backend/web.py`** — HTTP helpers for main's routers and the members' app: `project_or_404`, `image_or_404`,
+  `refuse_if_assigned` (the team lock as a 423) and `save_checked` (the editor's checked save).
+- **`backend/serializers.py`** — how rows look in answers: `serialize_ann`, `serialize_image` + `review_fields`,
+  `serialize_class`, `serialize_projects` + `project_counts`, `serialize_autolabel_job`.
+- `PALETTE` (class colours) is in `config.py`; the status groups (`LABELED_STATUSES`, `PREDICTED_STATUSES`, …) in
+  `services/status.py`.
+
+Per router, only what is not obvious:
+
+- **`projects.py`** — counts are computed in a fixed number of SQL queries: `annotated_count` = `labeled` + `approved`
+  (an approved image with no boxes is a checked-empty one), `predicted_count` = `auto` + `ready`; `fix` counts as neither.
+  Deleting a project goes through `cleanup.delete_project()`, not a bare ORM delete.
+- **`images.py`** — the list counts annotations, lowest model confidence, proposals and uncertainty in grouped queries for the
+  whole project (0.2 s for 5 000 images; per-image loads took 6 s). Upload, zip import and weight upload are plain `def`
+  endpoints so FastAPI runs them in worker threads (as `async def` their synchronous work froze every other request); the
+  import reads the zip from the upload's temporary file (5 000 images: 391 MiB instead of 1.4 GB). `PATCH` with
+  `expect_annotations` first takes SQLite's write lock (a no-op UPDATE), then compares annotation ids, so a background job
+  can't swap predictions between the check and the status change.
+- **`annotations.py`** — autosave is one `PUT` with the image's **full annotation set**, diffed by uid
+  (`services/annotations.save_set`): unchanged annotations keep their ids, only real changes create revisions, and rapid
+  autosaves of one annotation are coalesced (600 s window). It sets the image to `labeled` (`new` if the set is empty).
+  Geometry is validated (`AnnotationIn` → 422) and the kind must fit the task. With `expect_ids` the PUT answers **409** if
+  the image now holds other annotations — the editor merges instead of silently deleting them; **423** if a team member has
+  the image. Boxes of a class deleted meanwhile are dropped (`dropped_unknown_class`). `GET …/history`, `POST …/restore`.
+- **`models.py`** — `/api/models` merges DB weights (project + global), `PRETRAINED_MODELS` aliases and RF-DETR variants.
+  `/autolabel` and the ranking run as background `AutolabelJob`s polled by the UI. Three safety rules (in
+  `services/autolabel.py`): new boxes go through `jobs.drop_duplicates()`; an image is written only if its status is
+  unchanged since the job saw it (`jobs.claim_image()`); and "replace existing" deletes old boxes only when there are new
+  ones to put in their place. `/autolabel/{jid}/preview` returns the images a job touched; approving there is an ordinary
+  `PATCH` of the status. `/system/leaving` and `/system/here` are the idle-shutdown handshake (`jobs.py`).
+- **`sam.py`** — `/api/sam/models`, `/api/sam/warmup`, and `POST …/images/{iid}/sam`: a `point` / `box` prompt, or an
+  `exemplar` box (the editor's `E`). Stateless: the frontend resends the full point/box set. `POST …/sam/find-all` runs
+  over the dataset as an `AutolabelJob` (classes mode → `auto` annotations; generic mode → class-less `Proposal` rows).
+- **`datasets.py`** — augmentation preview, raw export, import, merge, and versions: `POST /versions` returns at once with
+  `status="building"` (a `BackgroundTasks` job) and the frontend polls. `…/health` computes statistics from the exported
+  files and caches them in the version's `stats`.
+- **`training.py`** — `trainer.start()` spawns a **separate OS process**, so a crash or `SIGTERM` can't take the web server
+  down and `stop()` can kill its process group; `ssh_router` holds the SSH settings and connection test.
+- **`bootstrap.py`** — state, start (400 with a reason, 409 while a round runs), progress, stop. **`jobs.py`**,
+  **`activity.py`**, **`quality.py`**, **`feedback.py`**, **`team.py`** — the job list (cancel / rollback), the event feed,
+  health / validate / queue / coverage / check / rules, corrections and remarks, and team mode (§11b). Endpoint lists: §10.
 
 ### 3.6 Services — the actual logic
 
-- **`storage.py`** — defines the on-disk layout (`data/projects/<pid>/{images,thumbs,versions}`)
-  and the one function everything else calls to persist an upload: `save_upload()`.
-  It first checks that the bytes are a readable image (nothing is written for a corrupt
-  file), de-duplicates filenames by appending `_1`, `_2`, …, stores an EXIF-rotated photo
-  **upright** (re-encoded once, without the orientation tag, so rotation metadata never has to
-  be dealt with downstream — RF-DETR's PIL loader included), stores formats a browser can't
-  display (TIFF, 16-bit/float images) as 8-bit PNG under `<stem>.png`, and builds a 320px JPEG
-  thumbnail. Both `importer.py` and the plain upload endpoint funnel
-  through this single function, so dedup/thumbnailing behavior is consistent everywhere.
-
-- **`sam.py`** *(service)* — SAM 3 in two forms: ultralytics' `SAM` for click/box
-  prompts (`predict()`), and `SAM3SemanticPredictor` for "find all" — a box exemplar
-  (`predict_all()`) or text phrases (`predict_phrases()`, which encodes the image once
-  for all phrases; this needs ultralytics' CLIP fork, see §5). Weights resolve from
-  `SEG_MODELS_DIR` before `MODELS_DIR`, and only names listed in `SAM_MODELS` are ever
-  loaded (a `.pt` is a pickle). **GPU sharing:** each copy takes ~2 GB, so only one lives
-  on the GPU — `_use(kind)` moves the requested one there and parks the other in CPU RAM
-  (`_park()`, ~1 s to swap back vs ~8 s cold), all under one `_gpu_lock` so a request
-  can't park a model another request is using. `warmup()` loads both ahead of time,
-  `release_gpu()` parks everything (Bootstrap calls it before training). Click/box prompts reuse the image's
-  encoding (`_prompt_cached()`): the first prompt on an image encodes it (~2.2 s for a phone photo on an RTX 4050),
-  every further click on that image takes ~0.03 s (≈0.2 s through the API instead of ~2.7 s); the encoding is
-  dropped when the image or its file changes, on warm-up and when the model is parked. "Find all" decodes
-  a copy downscaled to 1280 px and runs SAM 3 at its native **1008 px** input (`FIND_ALL_IMGSZ`;
-  without an explicit `imgsz` ultralytics used its generic 640 → 644, which lost small objects:
-  on VisDrone 1008 raised F1 .71 → .75 and tiny-object recall .32 → .73); on CUDA out-of-memory it
-  retries once at 644, then fails with a clear message. Masks become polygons in `mask_to_polygons()`
-  (`cv2.findContours` + `approxPolyDP`, anything under `min_area=60` dropped).
-
-- **`inference.py`** — the auto-label counterpart to `sam.py`: lazy-cached YOLO/RT-DETR/
-  RF-DETR loading, `resolve_weights()` turns a `"weight:<id>"` string into a real path (or
-  passes ultralytics aliases straight through, letting Ultralytics download them on demand
-  into `MODELS_DIR` via `YOLO_CONFIG_DIR`). `predict()` branches on `task` (classify →
-  top-1 label, segment → polygon masks, detect → boxes) and always returns
-  `{class_name, kind, data, confidence}` dicts — i.e. it speaks in the same shape as
-  hand-drawn annotations, which is exactly why `autolabel()` in `models.py` can push its
-  output straight into the `Annotation` table. `RTDETR` results share the exact same
-  `.boxes`/`.names` structure as `YOLO`'s (both inherit ultralytics' common `Results`
-  class), so `is_rtdetr_arch()` only decides *which loader* to call
-  (`_load_rtdetr` vs `_load_yolo`) — every line downstream of that is unaware which one
-  produced the result. The same detection happens a second time in `trainer.py`, *before*
-  `resolve_weights()` resolves a `"weight:<id>"` reference to its file path, because a
-  resolved path for a continued/fine-tuned weight won't contain "rtdetr" in the string —
-  the family is instead threaded through as `params["is_rtdetr"]` in the `TrainJob` row,
-  and `train_worker.py` picks `RTDETR` vs `YOLO` from that flag rather than guessing from
-  the path. When training finishes, the new `ModelWeight.arch` is tagged
-  `"rtdetr:<file>"` for rtdetr runs specifically, so a *future* `is_rtdetr_arch()` call on
-  that trained weight (e.g. auto-labeling with it later) still detects the family
-  correctly — everywhere else `arch` keeps its original untagged value, so this changes
-  nothing for existing YOLO weights. `uncertainty()` scores one image for active learning:
-  detection/segmentation use `detection_uncertainty()` (1 − the mean confidence of the
-  detections ≥ 0.25, nothing found = 0.5 — the earlier "most ambiguous detection decides"
-  saturated on busy images and didn't correlate with model errors);
-  classification uses the normalized entropy of the class probabilities. Segment predictions are
-  simplified with `simplify_polygon()` (Douglas-Peucker, 0.008 × perimeter — the same as SAM's outlines),
-  so a mask outline of hundreds of points becomes an editable polygon of ~10.
-
-- **`augmenter.py`** — wraps `albumentations`. `build_preprocess()` handles resize
-  (stretch or letterbox-pad) and grayscale; `build_augment()` maps every UI slider/toggle
-  (hflip, rotate, shear, brightness/contrast, hue/sat, blur, noise, CLAHE, cutout) onto an
-  albumentations transform with UI-value-derived limits. The tricky part is
-  `apply()`: bboxes go through `BboxParams`, but **polygons are routed through
-  `KeypointParams`**, each vertex tagged with a scalar id (`ann_idx * 100000 +
-  point_idx`) so they can be regrouped back into polygons after the transform —
-  albumentations has no native "polygon" primitive, only bboxes and keypoints, so this
-  encoding is what lets rotation/shear/flip keep segmentation masks geometrically valid.
-  Polygons that collapse to a degenerate shape after cropping are dropped.
-
-- **`exporter.py`** — two entry points:
-  - `generate(db, project, version)` — the full "Generate dataset version" pipeline:
-    filter images (annotated / approved-only per config), split into train/val/test
-    (`_split_images()`, which **respects `ImageAsset.split` pins first**, then randomizes
-    the rest with a fixed seed for reproducibility), preprocess every image once, and for
-    the train split only, additionally generate `multiplier - 1` augmented variants
-    (**val/test never get the augment pipeline** — only `build_preprocess`). The
-    preprocessing/augmentation pipeline runs identically regardless of output format.
-    detect/segment tasks always get the `images/`+`labels/` per-split layout plus a
-    `data.yaml` — the layout YOLO/RT-DETR training via ultralytics expects, written
-    unconditionally so every version is trainable in-platform regardless of
-    `config["format"]`. classify tasks always use class-per-folder instead (no format
-    choice — `generate()` raises early if `format == "coco"` for a classify project).
-    `config["format"] == "coco"` names the validation folder `valid/` (Roboflow's convention — RF-DETR reads
-    `valid/_annotations.coco.json`; `data.yaml` then says `val: valid/images`) and additionally writes, per split, one flat copy of the
-    images alongside a single `_annotations.coco.json` (`_write_coco_json()`) —
-    matching the Roboflow-style layout that pycocotools, HuggingFace `transformers`,
-    detectron2, and Roboflow's own `rfdetr` training script all expect out of the box.
-    Bbox annotations get `segmentation: []`; polygon annotations get a flattened
-    single-ring `segmentation` plus their enclosing rectangle as `bbox`
-    (`_coco_ann()`). Category ids are 1-based, matching COCO convention. This is a
-    second, parallel layout, not a replacement — a `"coco"` version's `data.yaml` is
-    identical to a `"yolo"` version's, so `"coco"` is strictly additive: images end up
-    written twice (once under `<split>/images/`, once flat under `<split>/`) since the
-    two layouts disagree on where the image sits.
-
-    Either way, zips the whole version folder and returns stats including `images` (files
-    written, augmented copies included), `source_images`/`source_images_total` (distinct
-    images per split, used by the Versions view to show real percentages), `format`,
-    `split_ids` (which image went to which split — Test model reads its test images from here,
-    not by re-splitting the project's current images), `skipped` (images or augmented copies
-    that could not be written, with the reason — the Versions list shows a ⚠ pill) and
-    `bad_annotations` (broken shapes left out; one used to drop its whole image silently) and `tiny_dropped`
-    (labels smaller than 4 px² after the resize, which albumentations removes — e.g. 4-px objects in a 2000-px photo
-    resized to 640; shown in the Versions list).
-    `data.yaml` has no `path:` key, so ultralytics resolves the splits next to the file and a
-    downloaded zip trains as-is on another machine.
-  - `export_raw(project, approved_only)` — the "just give me a zip" path: no
-    `DatasetVersion` row, no split, no preprocessing, no augmentation, **YOLO format
-    only** (no format choice here — this is the quick-pack path, not the versioned one).
-    Copies images as-is into `images/`+`labels/` (or class folders; a second image with the
-    same stem, e.g. `x.jpg` + `x.png`, becomes `x_<id>` so labels never collide), writes
-    `classes.txt` (also for classification, so a re-import keeps the class order) + a minimal `data.yaml`, zips —
-    each request in its own temporary folder
-    (two downloads at once used to delete each other's files), removed after the response
-    is sent (`remove_export`) — rebuilt fresh on every request so it always reflects
-    current annotations.
-
-- **`importer.py`** — the inverse of `exporter.py`, plus project-to-project merge:
-  - `import_zip()` sniffs a `data.yaml`/`classes.txt` for class names, then treats **any**
-    image file in the zip as an entry, matched to its label file by path first
-    (`…/images/x.jpg` → `…/labels/x.txt`, then a `x.txt` next to the image, then any `x.txt` —
-    the one sharing the most folders — so both `images/x.jpg`+`labels/x.txt` and nested
-    `train/images/x.jpg`+`train/labels/x.txt` layouts work, and `train/x.jpg` never gets
-    `valid/x.txt`), pins `image.split` from any `train`/`val`/`test` path component it finds. A
-    malformed label line is skipped and reported (`label_lines_skipped`, `label_line_errors`)
-    instead of aborting a half-done import. Classes are
-    matched **by name** against the target project — same helper
-    (`_get_or_create_class`) as autolabel uses, so imports and model predictions
-    "just work" against an existing class list without creating duplicates.
-  - `merge_project(target, source)` — copies every image file (`storage.save_upload`
-    handles the physical copy + rename-on-collision + rethumbnail), maps each source
-    annotation's class **by name** into the target project (creating it there if it
-    doesn't already exist), and refuses to run across mismatched `task_type`s.
-
-- **`trainer.py`** / **`train_worker.py`** — `trainer.start()` resolves the starting
-  weights, writes a `TrainJob` row, and `Popen`s
-  `python -m backend.services.train_worker --job <id>` with `start_new_session=True`
-  (its own process group, so `stop()` can `os.killpg()` the whole tree including any
-  DataLoader worker processes). `train_worker.py` is a tiny standalone script — it opens
-  its own DB session, loads the job's params, calls `YOLO(...).train(...)`, and on
-  success registers `best.pt` as a new global `ModelWeight` (so it immediately shows up
-  in Auto-label/Train dropdowns for the next round — the classic "annotate → train →
-  auto-label → review → retrain" loop this whole platform is built around).
-  `refresh_status()` is a defensive check called on every job-list/log request: if the
-  DB still says `running` but the worker is gone, it flips the job to `failed` without
-  ever having been told explicitly (covers the container-restarted-mid-training case).
-  "Gone" is decided by `worker_alive()`: it reaps a finished child (`waitpid`), then reads
-  `/proc/<pid>/cmdline` and only accepts the pid if it really is
-  `train_worker --job <this id>` — after a container restart pids start over, and a stored
-  pid can belong to any process, even the server. `kill_worker()` uses the same check
-  before `killpg`. `launch()` (split out of `start()`) spawns the worker for any inserted
-  `TrainJob`; Bootstrap uses it too. `stop()`/`delete()` on a Bootstrap job stop the whole
-  round. `train_worker.py` registers the weight under `params["weight_name"]` when given,
-  runs Bootstrap's labeling pass after training when `params["bootstrap_run"]` is set,
-  and calls `jobs.job_finished()` on exit. SSH jobs (`params["mode"] == "ssh"`) go
-  through `run_ssh()` → `ssh_runner.run_job()` instead.
-
-- **`ssh_runner.py`** / **`remote_train.py`** — training on another machine over SSH,
-  key authentication only (`BatchMode=yes`, so ssh can never stop and ask for a
-  password; `StrictHostKeyChecking=accept-new` with YAAP's own `data/ssh_known_hosts`).
-  Settings live in `data/ssh.json`; host/user are validated against option injection
-  (`-oProxyCommand=…`). A job: copy the version folder and `remote_train.py` (rsync,
-  falling back to scp), start `nohup setsid sh -c '…'` remotely (it writes `pid` and
-  `exitcode` files), stream `train.log` with `tail -F` (resuming from the byte offset
-  after a dropped connection, giving up after 15 minutes unreachable), then copy the run
-  folder back to `runs/job_<id>/` and register `best.pt`. Stop kills the remote process
-  group; delete can remove the remote `job_<n>` folder (refuses any other path).
-  `remote_train.py` is standalone (it can't import `backend`): it rewrites `data.yaml`'s
-  `path:` for the remote folder and prints `YAAP_RESULT {"best": …}`.
-
-- **`health.py`** — `compute(vdir, task)` reads an exported version folder and returns
-  images per split, empty images, labels per class and split, imbalance ratio,
-  objects-per-image histogram, object size and aspect statistics, duplicate images by MD5
-  (within a split and across splits — the latter is leakage), warnings and a 0–100 score.
-
-- **`bootstrap.py`** — one round = train a small YOLO model on every human-checked image
-  (`labeled`/`approved` — approved images without boxes train as background), then label the targets
-  (`new` images; with `refresh_unreviewed` `auto` ones and with `relabel_rejected`
-  `fix` ones — in both cases only if every box on them came from a model)
-  → `auto`. `start()` validates (≥5 labeled images; classify
-  needs two classes), builds the training set under `runs/job_<id>/dataset/` — **copies,
-  never hard links**, because ultralytics re-saves JPEGs it thinks are corrupt in place —
-  with validation = the training images, picks epochs (`auto_epochs`: 300 for ≤15 images,
-  150 for 30, down to 50 for 90+ — on VisDrone the old 100–150 left small-object models
-  under-trained, F1 .38 vs .51) and the batch (`auto_batch`: 8, or 16 from 64 images, halved
-  for every doubling of imgsz above 640), stores the class-name → id map, and launches the worker.
-  Every annotation a model writes records its tool in `Annotation.origin` (`sam`, `autolabel`,
-  `bootstrap`); a round only replaces its own earlier guesses (and pre-origin rows), and keeps
-  predictions made by SAM / Run a model unless `relabel_other_tools` is set — an early round is
-  often worse than SAM. In the
-  worker, `track_epochs()` mirrors progress into the row and `label_phase()` deletes the
-  copied set, then labels image by image through `_save()`: it writes only if the
-  image's status is unchanged since the round picked it (`jobs.claim_image`); a new
-  guess replaces an unreviewed old one, and "nothing found" keeps the old one. One failing
-  image is skipped; if all fail the round fails. `refresh()` fails a round whose worker
-  died silently (with a grace period while the worker is still being launched), `stop()`
-  kills it.
-
-  **`fill_missing` mode** (`BootstrapRequest.mode`): for images that already hold labels but lack some classes. It
-  trains on **person-labeled images only** (`human_images`: `labeled` / `approved`; machine-labeled ones lack the
-  very classes being filled in and would teach the model they are background), keeping ~20 % (≥ 2) of them out when
-  there are ≥ 10 (`pick_holdout`). `fill_phase` (runs in the worker after training) scores the model on the
-  held-out images per class, adds boxes only for classes at F1 ≥ `min_f1` (default: classes with no saved SAM prompts),
-  to every image that is not a person's (`FILL_STATUSES`: new, auto, ready, fix),
-  through `drop_duplicates` — **nothing is replaced or removed and statuses stay** — then runs `checks.check_images`
-  on all of them (`auto_check`). The job result carries the per-class scores, `added_classes`, counts and the check
-  summary (`BootstrapRun.report`). Rolling the job back removes the added boxes and puts agent-routed statuses back.
-
-- **`jobs.py`** — shared by every background job. Also the unified job table: `open_job`, `Tracker` (progress and
-  each image's status before the job wrote it), `close_job` (a job that stopped early but wrote something is
-  `partial`), `sync` (mirrors a worker's own table onto the `Job` row and carries a fill run's report as its result),
-  `cancel`, `rollback`, `emit` (an event), idempotent starts by `request_key`; an agent that is connected keeps the idle
-  shutdown from firing; jobs interrupted by a restart are marked on startup. `drop_duplicates(new, existing, max_overlap)` keeps
-  one box per object for every model-based labeling path (auto-label, Bootstrap, both find-all modes):
-  candidates are tried best-score first; one is dropped if it overlaps a kept or already-present box by
-  IoU ≥ 0.5 with the same class (`SAME_CLASS_IOU`, as in NMS) or by IoU ≥ `max_overlap` (default 0.7)
-  with any class; existing annotations always win; whole-image labels allow one per image. Items come
-  from `shape()`: polygons are compared by area (`poly_iou`, both filled into a 256-px raster — two
-  triangles splitting a square share a box but not an object), everything else by box. `claim_image(db, iid, seen)` runs a
-  no-op `UPDATE … WHERE status = seen`: it takes SQLite's write lock and tells whether a
-  person changed the image since the job picked it, so the check and the job's writes
-  until commit are one atomic step. The idle-shutdown handshake: `request_leave()`
-  (behind `/system/leaving`, sent when the tab closes) writes `data/.leave_at` when
-  nothing runs, or `data/.leave_pending` while a training job, Bootstrap round or
-  auto-label/find-all/ranking job runs; `job_finished()` (called when each of those
-  ends) turns a pending leave into `.leave_at` once nothing is busy; `cancel_leave()`
-  (behind `/system/here`) removes both. `fail_interrupted_jobs()` runs at startup and also
-  drops a `.leave_pending` left by a job that died with the old server. Every tab sends
-  `/system/here?tab=<id>` on load and every 20 s, and `/system/leaving?tab=<id>` on close:
-  while another tab has been seen in the last 60 s, leaving arms nothing (closing one of two
-  tabs used to stop the stack). `busy_reason()` refreshes training jobs first, so a dead
-  worker doesn't keep a shutdown pending forever, and `trainer.refresh_status()` calls
-  `job_finished()` when it marks one failed.
-
-- **`annotations.py`** — the one place annotations are written. `add` / `change` / `remove` / `save_set` (the editor's
-  diff-save) / `restore_revision` / `restore_image` / `rollback_job` record an `AnnotationRevision` for each change.
-  The caller says who is acting (`human` → source `manual`, `job` → `model`, `agent` → `agent`); the server decides
-  the provenance. `rollback_job` removes what the job added, restores what it replaced, and **keeps annotations edited
-  since** (reported as `kept_later_edits`).
-- **`status.py`** — the image status machine by actor (see §6.3). `set_status(im, new, actor, settings=…)` raises a
-  `StatusError` with a code (`STATUS_NOT_ALLOWED`, `APPROVE_NOT_ALLOWED`, …) when the actor may not make the move.
-- **`settings.py`** — per-project policy, JSON overrides on `Project.settings` over `DEFAULTS`: `review_mode`,
-  `agent_can_approve`, `agent_can_create_classes`, `agent_visual_access` (off / crops_only / full),
-  `max_images_per_agent_job`, `visual_review_budget_images`, `bootstrap_uses_reviewed`, `confirm_scope_above` (100),
-  `auto_accept` (declared, off). `update()` refuses unknown keys and wrong types. Agents can read but not change it.
-- **`autolabel.py`** — auto-label (`start` / `run` / `scope`: class map, per-class confidence floors, sample size,
-  statuses, replace options), uncertainty ranking, test-model.
-- **`findall.py`** — SAM 3 find-all: classes mode uses each class's **saved prompts** (only images with no annotations
-  are touched), generic mode stores class-less proposals; `start(..., request_key)` is idempotent.
-- **`prompts.py`** — scores candidate SAM 3 phrases against up to 12 images a person labeled: each phrase is run, its
-  boxes matched greedily to the person's boxes at IoU ≥ 0.5, precision / recall / F1 per phrase. F1 ≥ 0.5 counts as
-  "covered"; classes no phrase reaches are `uncovered`. Writes nothing.
-- **`rules.py`** — learns each class's rules from images a person labeled or approved (≥ 5): `count` = [min, max]
-  boxes per image where present, `required` = on ≥ 90 % of labeled images, `inside` = the outermost class that holds
-  ≥ 90 % of its boxes. `ensure()` learns on first use; `normalize()` validates hand edits. **Caveat:** "labeled"
-  includes approved images, so if the approved images are a biased subset (say only the ones SAM 3 found boxes on) a
-  class can look "required" when it isn't — correct it with `set_class_guidelines(rules=…)`.
-- **`checks.py`** — `check_images()`: for each model- or agent-labeled image (statuses `auto`, `ready`,
-  `fix`; never approved, person-labeled or empty images, never a person's box): removes boxes outside
-  the class they always sit in (`stray_removed`), flags `missing_class` / `extra_boxes`, writes a note ("Rule check …"),
-  and routes the image — clean → `ready`, problem → `fix`. Structural, not visual: the note says so.
-- **`coverage.py`** — per class: who labeled it (you only / SAM 3 prompt / trained model), images missing it, and a
-  `state` (`covered`, `partial`, `needs_your_labels`); plus `stage` / `next_step` / `who`, derived from the project's
-  current state so it survives a new session: `label_examples → score_prompts → find_all → label_missing → fill →
-  check → label_rest → review → done`. A failed scoring run does not count as scored.
-- **`quality.py`** — review flags (`FLAGS` with weights: invalid_geometry, agent_doubt, low_conf, overlap_dup,
-  count/size outliers, missing_class, extra_boxes, stray_removed …), priority, `run_validation`, `review_queue`,
-  `dataset_health`.
-- **`feedback.py`** — from the revision history: per class how many machine objects people kept, adjusted, gave
-  another class, deleted, or rejected with the image, and how many they had to add; `keep_rate`, `weakest_classes`;
-  plus typed remarks (events of kind `remark`).
-- **`preview.py`** — pictures for agents, JPEG capped at 1024 px: `render_image` (overlays numbered, optional zoom
-  region), `contact_sheet` (≤ 36 images), `class_crops` (≤ 64 numbered crops of one class).
-- **`cleanup.py`** — `delete_project()`: the ORM cascade only covers images (with their
-  annotations, scores, proposals), classes and versions, so this also deletes the
-  project's training jobs (stopping a running one or a Bootstrap round first, then
-  `trainer.delete()` removes `runs/job_<id>/`, the log and the registered weight), the
-  weights uploaded for the project (the file only if YAAP stored it under
-  `data/models`/`data/runs` and no other weight row uses it), its auto-label jobs and
-  Bootstrap rounds, then the project folder. Remote SSH folders are left alone.
+- **`storage.py`** — the on-disk layout and the one function every upload goes through, `save_upload()`: it checks the bytes
+  are a readable image (nothing is written for a corrupt file), de-duplicates names (`_1`, `_2`), stores an EXIF-rotated
+  photo **upright** (re-encoded once, so rotation never has to be handled downstream — RF-DETR's loader included), stores
+  formats a browser can't show (TIFF, 16-bit) as 8-bit PNG, and builds a 320 px thumbnail. Import and upload share it, so
+  behaviour is the same everywhere.
+- **`sam.py`** — SAM 3 in two forms: `SAM` for click/box prompts (`predict()`) and `SAM3SemanticPredictor` for find-all
+  (`predict_all()` with a box exemplar, `predict_phrases()` with text, which needs ultralytics' CLIP fork, §5). Only names in
+  `SAM_MODELS` are ever loaded (a `.pt` is a pickle). **GPU sharing:** each copy is ~2 GB, so one lives on the GPU and the
+  other is parked in CPU RAM (`_use()` / `_park()`, ~1 s to swap vs ~8 s cold) under one `_gpu_lock`. Click/box prompts reuse
+  the image's encoding (`_prompt_cached()`: first prompt ~2.2 s, later ones ~0.03 s); it is dropped when the image changes.
+  Find-all decodes a copy downscaled to 1280 px and runs at SAM 3's native **1008 px** (`FIND_ALL_IMGSZ`; ultralytics'
+  default 640 → 644 lost small objects: on VisDrone F1 .71 → .75, tiny-object recall .32 → .73), retrying once at 644 on
+  CUDA out-of-memory. Masks become polygons in `mask_to_polygons()` (anything under `min_area=60` is dropped).
+- **`inference.py`** — the auto-label counterpart: cached YOLO / RT-DETR / RF-DETR loading; `resolve_weights()` turns
+  `"weight:<id>"` into a path. `predict()` branches on task and always returns `{class_name, kind, data, confidence}` — the
+  same shape as hand-drawn annotations, so predictions go straight into the `Annotation` table. `is_rtdetr_arch()` only picks
+  the loader. **Why trained RT-DETR weights are tagged:** after `resolve_weights()` a fine-tuned path no longer contains
+  "rtdetr", so the family travels as `params["is_rtdetr"]` through training and the new `ModelWeight.arch` is stored as
+  `"rtdetr:<file>"`; YOLO weights keep their plain value. `uncertainty()` scores one image for active learning: detection
+  uses `1 − mean confidence of detections ≥ 0.25` (nothing found = 0.5; "the most ambiguous detection decides" saturated on
+  busy images and did not track model errors), classification the normalized entropy. Segment output is simplified
+  (`simplify_polygon()`, Douglas-Peucker 0.008 × perimeter, like SAM's) so a mask becomes an editable polygon of ~10 points.
+- **`augmenter.py`** — wraps `albumentations`: `build_preprocess()` (resize stretch/letterbox, grayscale), `build_augment()`
+  (every UI control → a transform), and `apply()`. **Polygons go through `KeypointParams`**, each vertex tagged
+  `ann_idx * 100000 + point_idx` and regrouped afterwards — albumentations has only bboxes and keypoints, so this is what keeps
+  masks valid under rotation/shear/flip. Polygons that degenerate after cropping are dropped.
+- **`exporter.py`** — `generate(db, project, version)`: filter images, split into train/val/test (`_split_images()` **respects
+  `ImageAsset.split` pins first**, then shuffles with a fixed seed), preprocess every image once, and for the train split only
+  add `multiplier − 1` augmented copies (**val/test never get augmentation**). detect/segment always get `images/` + `labels/`
+  per split plus `data.yaml` (so every version is trainable in-platform); classify uses class folders and refuses `coco`.
+  `config["format"] == "coco"` additionally writes one flat copy of the images plus `_annotations.coco.json` per split
+  (`_write_coco_json()`, Roboflow layout; the validation folder is `valid/`; category ids are 1-based; a polygon gets a
+  single-ring `segmentation` and its enclosing `bbox`) — strictly additive, so images end up on disk twice. The stats it returns
+  include `source_images` per split (the Versions view's real percentages), `split_ids` (Test model reads its images from
+  here, not by re-splitting), `skipped` (what could not be written, with the reason), `bad_annotations` and `tiny_dropped`
+  (labels under 4 px² after resize). `data.yaml` has no `path:` key, so a downloaded zip trains as-is elsewhere.
+  `export_raw()` is the quick path: no version row, no split or augmentation, YOLO only; a second image with the same stem
+  becomes `x_<id>`; it writes `classes.txt` (so a re-import keeps the order), each request in its own temporary folder
+  (two downloads at once used to delete each other's files), removed after the response (`remove_export`).
+- **`jsonsafe.py`** — `RejectNonFinite` (ASGI middleware: a JSON body with NaN / Infinity → 422 before any route), `SafeJSONResponse`
+  (the app's default response: a non-finite number already stored is written as null) and the validation-error handler; installed
+  on the main app and the members' app. `inference.announce_download()` / `alias_present()` / `_load_failure()` tell a person when a
+  pretrained model is fetched on first use and what to do offline; `/api/models` lists `downloaded`.
+- **Request checks** (`schemas.py`, `settings.py`, `inference.check_task`, `idfloor.py`): `VersionCreate` / `TrainRequest` /
+  `InferenceRequest` validate ratios, sizes, epochs, batch, confidence; `inference.model_task()` / `check_task()` refuse a model of
+  another task in Auto-label and Train (Bootstrap had its own check); `settings.py` has numeric ranges (and refuses non-finite
+  numbers); `idfloor.py` keeps the highest project id ever used in `data/project_id_floor`, so SQLite cannot hand a deleted
+  project's id to a new one. `mcp/server.py` turns argument errors into the YAAP error envelope (`_argument_error`).
+- **Rollback and the rule check:** `checks.check_images(on_route=…)` reports each status it changes; the fill passes
+  `tracker.touched`, so `jobs.rollback` restores those statuses too and clears the check's note and flags.
+- **`boxes2masks.py`** — Boxes → outlines (segment projects): a SAM box prompt per box, the mask whose box overlaps the given one
+  by ≥ 0.5 replaces the box (class kept, `origin=sam`), others stay boxes; images → `auto`; an `AutolabelJob` of type
+  `boxes_to_outlines` (cancel, rollback, `back_to_review`); `POST /api/projects/{pid}/sam/boxes-to-outlines`.
+  `rules.py` learns `area` (a share of the image) and `checks.py` routes outlines outside it (`size_outlier`);
+  `quality._stats` computes `edge_ok` (classes whose person-made shapes often touch the border).
+  `bootstrap.auto_epochs(n, imgsz)` aims for `STEP_BUDGET` optimizer steps. The Auto-label status endpoint keeps `cancelled`.
+  `augmenter.compose_staged()` shifts polygon points by half a pixel around the augmentation (flips are exact); the COCO export
+  writes the polygon's area; deleting a class resets images left without annotations to `new`.
+- **`geometry.py`** — one rule for every stored shape, whoever draws it: `normalize(kind, data, width, height, task)` clips a box
+  to the image (entirely outside → refused), drops duplicate / closing vertices and clips an outline, refuses an outline with
+  fewer than 3 points, no area (its points on a line) or that crosses itself (`crosses()`, vectorised, skipped above 20 000
+  vertices), and gives the project's kind — a detect project keeps boxes (an outline becomes its bounding box), a segment
+  project keeps outlines (a box becomes a 4-point rectangle). Used by the editor's save (`web.save_checked`, so the members'
+  app too — an untouched old shape never blocks a save), the importer and the agent's `update_annotations`; the frontend has the
+  same crossing test (`polyCrosses`, `shared/shapes.js`) and takes a vertex edit that would cross back before it is sent.
+- **`importer.py`** — the inverse. `import_zip()` reads class names from `data.yaml` / `classes.txt`, treats **any** image
+  in the zip as an entry and matches its label file by path (`…/images/x.jpg` → `…/labels/x.txt`, then next to the image, then
+  the `x.txt` sharing the most folders — so `train/x.jpg` never gets `valid/x.txt`), pins `split` from a `train`/`val`/`test`
+  path part, and reports malformed label lines (`label_lines_skipped`) instead of aborting. Classes match **by name** (same
+  `_get_or_create_class` as auto-label). `merge_project()` copies images through `save_upload`, maps classes by name, and
+  refuses mismatched `task_type`s.
+- **`trainer.py`** / **`train_worker.py`** — `start()` resolves the weights, opens a `TrainJob` and `Popen`s
+  `python -m backend.services.train_worker --job <id>` with `start_new_session=True`, so `stop()` can `os.killpg()` the tree
+  including DataLoader workers. The worker opens its own session, trains, and registers `best.pt` as a global `ModelWeight`
+  (the annotate → train → auto-label loop). `refresh_status()` flips a `running` job whose worker is gone to `failed`
+  (container restarted mid-training); "gone" is `worker_alive()`: reap a finished child, then accept a pid only if
+  `/proc/<pid>/cmdline` really is `train_worker --job <this id>` — after a restart pids start over and a stored one can belong
+  to any process. `kill_worker()` makes the same check. `launch()` is shared with Bootstrap. SSH jobs go through `run_ssh()` →
+  `ssh_runner.run_job()`.
+- **`ssh_runner.py`** / **`remote_train.py`** — training on another machine, key auth only (`BatchMode=yes`,
+  `StrictHostKeyChecking=accept-new` with YAAP's own `data/ssh_known_hosts`); settings in `data/ssh.json`; host/user are checked
+  against option injection (`-oProxyCommand=…`). A job: copy the version and `remote_train.py` (rsync, falling back to scp),
+  start `nohup setsid sh -c '…'` remotely (it writes `pid` / `exitcode` files), stream `train.log` with `tail -F` (resuming from
+  the byte offset after a drop, giving up after 15 minutes), copy the run folder back and register `best.pt`. Stop kills the
+  remote process group; delete can remove the remote `run_<n>` / `job_<n>` folder (never any other path). `remote_train.py` is
+  standalone (it cannot import `backend`).
+- **`health.py`** — `compute(vdir, task)` reads an exported version: images per split, empty images, labels per class and split,
+  imbalance, objects-per-image, size/aspect statistics, duplicates by MD5 (within a split, and across splits = leakage),
+  warnings and a 0–100 score.
+- **`bootstrap.py`** — one round = train a small YOLO on every person-checked image (`PERSON` statuses; approved-empty images
+  train as background), then label the targets → `auto`. A round is **one `BootstrapRun` job** with a training step and a
+  labeling step as child rows (§3.3). `_plan_round()` validates (≥ 5 labeled images; classify needs two classes) and `start()`
+  copies the training set into the training step's run folder — **copies, never links**, because ultralytics re-saves JPEGs it
+  thinks are corrupt in place — validation = the training images, `auto_epochs` (300 for ≤ 15 images down to 50 for 90+; the old
+  100–150 under-trained small objects: F1 .38 vs .51) and `auto_batch`. Models record their tool in `Annotation.origin`; a round
+  replaces only its own earlier guesses and keeps SAM / auto-label predictions unless `relabel_other_tools`. In the worker
+  `track_epochs()` mirrors progress and `label_phase()` writes image by image through `_save()`, only if the image's status is
+  unchanged (`jobs.claim_image`); one failing image is skipped, all failing fails the round. `refresh()` fails a round whose
+  worker died silently (with a grace period while launching).
+  **`fill_missing` mode** adds classes to images that already have labels: it trains on **person-labeled images only** (machine
+  labels lack the very classes being filled and would teach background), holds ~20 % (≥ 2) out when there are ≥ 10
+  (`pick_holdout`), scores the model per class on them (classes to fill: `fill_classes`, default the classes with no saved prompts, or
+every class when all have prompts — `default_fill_classes`), adds boxes only for classes at F1 ≥ `min_f1` to every image that is not a
+  person's (`FILL_STATUSES`) through `drop_duplicates` — **nothing is replaced or removed, statuses stay** — then runs
+  `checks.check_images`. The result is in `BootstrapRun.report`; rollback removes the added boxes.
+  **`pick_route`** (default on): `_sam_holdout` runs SAM 3 with each class's saved prompts on the same held-out images (phrases
+  pooled, near-copies dropped as find-all does); per class `route` = `sam` (SAM ≥ model, a tie, or nothing to compare on —
+  nothing added), `model` (added; for a class with prompts SAM's unreviewed objects of it are removed first in `_fill_save`,
+  recorded with the round's job id so rollback brings them back) or `none`. `report.replaced_classes`; the round's message lists
+  the routes.
+- **`jobs.py`** — everything shared by background jobs: `open_job`, `Tracker` (progress + each image's status before the job
+  wrote it), `close_job` (stopped early but wrote something = `partial`), `cancel`, `rollback`, `emit` (an event), idempotent
+  starts by `request_key`. `drop_duplicates(new, existing, max_overlap)` keeps one box per object for every model-based path:
+  best score first; dropped if it overlaps a kept or existing box by IoU ≥ 0.5 with the same class (`SAME_CLASS_IOU`) or ≥
+  `max_overlap` (0.7) with any class; existing annotations win; polygons compare by area (`poly_iou`, a 256 px raster — two
+  triangles splitting a square share a box, not an object). `claim_image(db, iid, seen)` is a no-op `UPDATE … WHERE status =
+  seen` that takes SQLite's write lock and tells whether a person changed the image since the job picked it, so check and writes
+  are one atomic step (and it refuses images a team member has). **Idle shutdown:** `/system/here?tab=<id>` every 20 s and
+  `/system/leaving` on close; while another tab was seen in the last 60 s nothing arms. `request_leave()` writes `data/.leave_at`
+  when idle or `data/.leave_pending` while a job runs; `job_finished()` turns pending into `.leave_at`; `cancel_leave()` removes
+  both; `fail_interrupted_jobs()` runs at startup and drops a `.leave_pending` left by a dead job. `busy_reason()` refreshes
+  training jobs first so a dead worker doesn't hold a shutdown forever.
+- **`annotations.py`** — the one place annotations are written (`add` / `change` / `remove` / `save_set` / `restore_*` /
+  `rollback_job`), each recording an `AnnotationRevision`. The caller names the actor (`human` → `manual`, `job` → `model`,
+  `agent` → `agent`, `member` → `manual` + `annotator`); the server decides provenance. `rollback_job` removes what the job
+  added, restores what it replaced, and **keeps annotations edited since** (`kept_later_edits`). `guard()` refuses writes to an
+  image a team member has.
+- **`status.py`** — the image status machine by actor (§6.3): `set_status(im, new, actor, settings=…)` raises `StatusError`
+  with a code; `restore()` and `after_machine_edit()` are the two writes that are not an actor's transition.
+- **`settings.py`** — per-project policy (JSON over `DEFAULTS`): `review_mode`, `agent_can_approve`, `agent_can_create_classes`,
+  `agent_visual_access`, `max_images_per_agent_job`, `visual_review_budget_images`, `bootstrap_uses_reviewed`,
+  `confirm_scope_above`, `auto_accept`. `update()` refuses unknown keys and wrong types; agents can read, not change.
+- **`autolabel.py`** / **`findall.py`** — the loops behind the auto-label, ranking and SAM find-all endpoints (`start` validates and
+  registers, `run` loops). Classes-mode find-all uses each class's saved prompts and touches only images with no annotations.
+- **`prompts.py`** — scores candidate SAM 3 phrases against up to 12 person-labeled images (greedy IoU ≥ 0.5 matching → precision /
+  recall / F1 per phrase); F1 ≥ 0.5 = "covered". Writes nothing.
+- **`rules.py`** — learns per-class rules from ≥ 5 person-labeled images: `count` = [min, max] where present, `required` = on ≥
+  90 % of images, `inside` = the outermost class holding ≥ 90 % of its boxes. **Caveat:** "labeled" includes approved images, so a
+  biased approved subset can make a class look "required" — correct it with `set_class_guidelines(rules=…)`.
+- **`checks.py`** — `check_images()` rule-checks `MACHINE` statuses only (never a person's boxes, never approved/empty images,
+  never an image a team member has): removes boxes outside the class they always sit in, flags `missing_class` / `extra_boxes`,
+  writes a "Rule check …" note and routes the image to `ready` or `fix`. Structural, not visual — the note says so.
+- **`coverage.py`** — per class: who labeled it, images missing it, a `state`; plus `stage` / `next_step` / `who`, derived from
+  the project's state so it survives a new session (`label_examples → score_prompts → find_all → label_missing → fill → check →
+  label_rest → review → done`). A failed scoring run does not count as scored.
+- **`quality.py`**, **`feedback.py`**, **`preview.py`** — review flags and priority / validation / the review queue; per-class
+  correction statistics from revision history plus typed remarks; JPEG pictures for agents (≤ 1024 px: overlays, contact sheets,
+  class crops).
+- **`cleanup.py`** — `delete_project()`: the ORM cascade covers images, classes and versions; this also stops and deletes training
+  jobs and Bootstrap rounds (run folders, logs, registered weights), uploaded weights (the file only if YAAP stored it and no other
+  row uses it), and the project folder. Remote SSH folders are left alone.
+- **Team mode** (`services/team/`, `team_app.py`) — §11b.
 
 ---
 
 ## 4. Frontend
 
-No framework, no bundler. Three script tags load in order (`api.js` → `editor.js` →
-`app.js`), each attaching globals (`API`, `Editor`, and everything in `app.js`) that the
-next one uses.
+No framework, no bundler. Plain script tags load in the order `index.html` lists them: `api.js` → `editor.js` →
+`shared/*.js` → `views/*.js` → `team.js` → `app.js` (last: it starts the app on `DOMContentLoaded`; every file
+before it only defines functions). Their top-level functions are globals. The frontend tests read the same list
+from `index.html`, so a new file only has to be added there.
 
 ### 4.1 `index.html` — the shell
 
@@ -658,246 +490,145 @@ wired up to do it automatically.
 One object, `API`, with one method per endpoint. `API._j()` is the shared JSON
 fetch-and-throw helper — every other method is a one-liner calling it, except the ones
 that need `FormData` (`upload`, `importDataset`, `uploadWeight`) or a raw blob
-(`augPreview` returns an object URL). This file has no logic beyond "shape the request,"
-which keeps `app.js` free of any `fetch()` calls at all. Errors are thrown as `Error`s
-carrying the server's `detail` message and the HTTP status (`e.status`), so a view can
-react to a specific code (Quick Review reloads the image on a 409).
+(`augPreview` returns an object URL). `API.request()` is the one place a request is made, retried and failed (the members'
+browser calls it too, with its own header — `member.js`). **Errors:** every failure is an `Error` with `.status` (0 = no
+answer), `.offline` (the server could not be reached; the message says so) and the server's `detail`, so a page can react to a
+specific code (the editor merges on 409 and turns read-only on 423; a member's browser goes to the key page on 401) — those
+reach the page untouched. **Retries:** a `GET` with no answer or a 502 / 503 / 504 is retried twice (0.5 s, 1.5 s;
+`API.retryDelays`); a write is **never** retried — the editor's save protocol decides itself when to send again, and a blind
+second `POST` could start a second job. `tests/frontend/api.test.html` covers it.
 
-### 4.3 `app.js` — router + every view
+### 4.3 `app.js` and `views/` — router + one file per page
 
-A tiny hash router: `#/` → `viewHome()` (project grid), `#/p/<id>/<view>` → one of the
-view functions in the big dispatch table in `route()`. Global mutable state lives in one
-object, `S` (current project, image list, current image index, the live `Editor`
-instance, poll-interval handles). Each view function is self-contained: it sets
-`$("#stage").innerHTML`, wires up event handlers, and does its own data fetching — there's
-no shared component model, view functions just fully re-render on every navigation.
+A tiny hash router in `app.js`: `#/` → `viewHome()` (project grid), `#/p/<id>/<view>` → a view function from the dispatch
+table in `route()`, each defined in `views/<page>.js`. Global mutable state is one object, `S` (current project, image list,
+current image index, the live `Editor`, poll handles, remembered filters). A view sets `$("#stage").innerHTML`, wires its
+handlers and fetches its own data; there is no component model, every navigation re-renders. `toast(msg, kind, ms)` is the
+shared notification. How each page is used: [USAGE.md](USAGE.md) A1–A5.
 
-The topbar chip shows `N imgs · N labeled · N predicted` (see `annotated_count` /
-`predicted_count`, §3.5); the project cards on the Projects page show the same numbers.
-`toast(msg, kind, ms)` is the shared notification (e.g. "✓ Uploaded N image(s)").
+**Hand-offs.** A page that opens another on a particular image or subset calls `openView(view, hints)` (or `setHandoff` when it
+renders the page itself); the opened page reads them once with `takeHandoff(view)`. `route()` drops a hand-off meant for any
+other page, so a stale hint can't open the wrong image later. Keys: `annotate` `{ imageId, scope, warnIfAnnotated }`, `review`
+`{ mode, imageId, only, member }` (the Review rail item and the review screen share `review`).
+
+**Rail and tabs.** The rail has one item each for Dataset (`viewGenerate` + `viewVersions`) and Train (`viewTrain` +
+`viewTestModel`); they stay separate routes, `groupTabs()` draws a tab bar of links above each, and `RAIL_OF` maps `versions`,
+`testmodel`, `quickreview`, `distribute` to the item that stays lit.
 
 Views, in rail order:
 
-- **Adding images and datasets** — part of `viewImages` (the old `#/upload` address still opens it): `dropZoneHtml` /
-  `wireDropZone` / `uploadFiles` (a big drop zone on an empty project, a slim bar above the grid otherwise) and
-  `datasetDialog` (the **⋯ Dataset** button): raw zip download (`API.exportRawUrl`), zip import, and the
-  merge-from-another-project dropdown (only projects with a matching `task_type`).
-- **`viewOverview`** *(the project's landing page, rail "Overview")* — built from three light calls, not the image list:
-  `/quality/health` (counts by status, per-class objects and images, warnings), `/quality/coverage` (the next step and who
-  does it, who labeled each class) and `/activity` (the last six events). It shows a **What's next** card with buttons that
-  fit the stage (Upload / Label / Review N images / Let an agent do this / Auto-label / Generate), a stacked **bar of
-  images by status** (each segment links to Images), the legend, the class table and the recent activity.
-- **`viewImages`** *(the grid, rail "Images")* — filter chips with live counts (`QC_FILTERS` / `qcMatch()`): **To review**
-  (a pseudo-filter: `auto` + `labeled` + `ready`, the images that still need a decision), **New**, **Auto**, **Labeled**,
-  **Ready**, **Needs fix**, **Approved**. The chips only filter (they no longer jump into a viewer). Each tile has
-  open-in-editor, approve, send-back and erase buttons, flag chips and a ✎ note chip; clicking a tile opens the review
-  viewer for images waiting for a decision (and for approved ones) and the editor for `new` / `fix` ones. A **Size** slider
-  (`--tile`, remembered) sizes the tiles; **Most doubtful first** sorts by `review_priority`; **Check labels** calls
-  `/quality/validate`. The page uses the full window width.
-  **Paging:** every long list of images is shown 50 at a time (`PAGE_SIZE`). The helpers `pageCount`, `pageSlice`,
-  `pagerHtml` and `mountPager(host, total, page, setPage)` draw « ‹ › » buttons and a page-number box above and below
-  the grid; `S.qcPage` is reset to 0 by a filter or sort change and clamped to the last page. The same helpers page
-  the auto-label preview grid (`S.alPage`); the Test-model page already pages through the server (50 per request by
-  default). The image list is sent gzipped (§3.1) but still fetched whole.
-- **`viewReviewQueue`** *(rail "Review")* — the review screen below, opened straight on the queue of everything waiting for
-  a decision (`auto`, `labeled`, `ready`). An empty queue goes back to the Overview.
-- **Grouped views.** The rail has one item for each of Dataset (Generate + Versions: `viewGenerate`, `viewVersions`) and Train
-  (Train + Test model: `viewTrain`, `viewTestModel`). They stay separate views with their own routes; `groupTabs()` draws
-  a tab bar of links above each, and `RAIL_OF` maps `versions` → Dataset, `testmodel` → Train and `quickreview` → Review so
-  the right rail item stays lit.
-- **`viewQuickReview`** *(the review screen)* — one image filling the window, in two modes: `review` (Accept `A` /
-  Reject `R`, then the next image; drains the **To review** queue) and `approved` (browse, with a revert button).
-  `←` / `→` step through the queue **without deciding**. The viewer is one SVG with a `viewBox` that is zoomed and
-  panned (wheel zooms at the cursor, drag pans, `F` / double-click fits). Labels and outlines are sized in *screen*
-  pixels, so they stay the same at any zoom or image size (`annotationShapesSvg(…, { fontSize, strokePx })`, redrawn
-  when the zoom changes). Overlays: `B` boxes, `L` name tags (the hovered or selected box still shows its tag), hold
-  `H` for the bare image, a **Fill** slider (`--ann-fill`), a **Label size** slider, and one chip per class that hides
-  that class; these settings persist in `localStorage` (`yaap.reviewView`). Clicking a box selects it and `Del`
-  removes just that box (review mode only, through `PUT …/annotations` with `expect_ids`); `E` opens the editor. The
-  image's flags and note show on the image. Accept sends `expect_annotations`, the ids on screen; on a 409 it
-  re-renders with the current ones. **⏏ Exit** / `Esc` return to the Overview. `S.reviewOnly` (one-shot) confines the queue
-  to given ids (Bootstrap's "Review round N"). Classification annotations show as a class tag.
-- **`viewAnnotate`** — the canvas editor screen; see §4.4/§4.5, this is the largest and
-  most stateful view. With no images in the chosen scope it shows "No images to
-  annotate" + Return to Overview. **Most uncertain first** (shown once images have been
-  ranked) walks unlabeled images by `uncertainty`. **⌖ Label found objects** walks an
-  image's generic-find-all proposals (one at a time, highlighted, class panel
-  bottom-right), then jumps to the next image that has proposals.
-- **`viewAutolabel`** — six tabs (`setAlTab`, remembered in `S.alTab`): Bootstrap · Run a model · SAM 3 · Active learning · Weights · **Agent**. The Agent tab is **red** (`.tab-red`, `.tab-red-card` — the same manner as the Colab training tab): pictures an agent looks at can leave this machine. It shows where the project stands (`/quality/coverage`), how to connect an agent and the commands. The panes are all in the DOM, toggled with `hidden`, so every handler below is wired as before. The panes, in tab order:
-  - **Bootstrap** — the card for `services/bootstrap.py`: counts (labeled / empty /
-    unlabeled / unreviewed / "+N since the last round"), options, the run button
-    (⚡ Bootstrap → ⚡ Run round N), a hint chip, and the round's progress, built once per
-    run+status and then updated in place by `pollBootstrap()` every 1.5 s (bar, message,
-    log), so the log stays scrollable and Stop clickable. When a round is done it offers
-    **Review round N → (count)**, and the model picker below gains the new weights.
-  - **Run a model** — described below.
-  - **Find all by concept — SAM 3** — *By class* (tick classes, edit each phrase) or
-    *Generic — outline everything, label later* (generic nouns → proposals, then
-    "Label the found objects →").
-  - **Active learning** — "Rank unlabeled images" with the selected model.
-  - **Bring your own weights** — `.pt` upload.
-
-  The **Run a model** part: model picker (merges DB weights + pretrained aliases +
-  RT-DETR + RF-DETR), confidence/scope controls, "replace existing" and "add new
-  classes" (off by default) checkboxes.
-  "Run auto-label" starts the background job and hands off to `watchAutolabelJob()`,
-  which polls `/autolabel/{jid}` (rendering `job.log`/`processed`/`total` into a
-  `.logbox`, same styling as training job logs) until it's done, then calls
-  `renderAlPreviewGrid()`: an `.al-grid` of cards — one per labeled image, each an SVG
-  preview built with the same `annotationShapesSvg()` helper Quick Review uses — with a
-  per-card "Approve → To review" button (`PATCH status=review`) plus a header
-  "Approve all" button that `confirm()`s before bulk-patching every not-yet-approved card
-  in the batch. Nothing is auto-flagged for review anymore; the human decides per image
-  or in one deliberate bulk action.
-- **`viewGenerate`** — the split/preprocess/augmentation form; every augmentation
-  op renders from a single `AUG_DEFS` array (name, label, `check`|`range`, min, max,
-  step) so adding a new op is a one-line addition, not a new form field to hand-wire.
-  "Only include approved images" defaults checked. An "Export format" select (YOLO/COCO)
-  sits above the split controls — hidden entirely for classify projects, since COCO has
-  no classification convention the way YOLO's folder layout does.
-- **`viewVersions`** — polls every 3s while status is `building`; shows per-split
-  percentages computed from `source_images`/`source_images_total` in the stored stats.
-  **♥ Health** opens the version-health panel (`healthHtml()`): score, warnings, images
-  per split, labels per class, objects-per-image histogram, object size/shape, duplicates.
-- **`viewTrain`** — three tabs, not three views (`setTrainTab()` just toggles `hidden` on
-  panes already in the DOM, all rendered up front), with one shared job list underneath
-  (SSH jobs carry a 🔌 host badge, Bootstrap jobs say "bootstrap round N" instead of a
-  version):
-  - **Local train** — dataset-version + architecture form (pretrained YOLO aliases,
-    RT-DETR aliases, and any previously trained/uploaded weight), a collapsible
-    `<details class="hp-details">` box exposing every Ultralytics `train()` hyperparameter
-    and built-in-augmentation kwarg from their docs (`TRAIN_HYPERPARAMS` /
-    `TRAIN_AUG_DEFS` arrays, rendered by `renderHpRow()`), and the live job list with
-    per-job log tailing (polled every 3.5s). Every hyperparameter row is opt-in — a
-    `num`/`opt-select` row needs its own checkbox ticked before `collectTrainExtra()`
-    includes it in the request; a `bool3` row is a single tri-state select
-    (`(default)`/On/Off) since there's no natural "off" checkbox state distinct from
-    "don't touch this." Untouched rows are simply omitted so Ultralytics' own defaults
-    apply — nothing here ever silently overrides a default you didn't ask to change.
-  - **SSH** — host/user/port/identity file/remote python/work dir form (saved to the
-    server), **Test connection** (shows the remote torch/CUDA/GPU/ultralytics), the same
-    optional hyperparameters, and "Start training on SSH host".
-  - **Google Colab** — a `.train-colab` card with a solid red border (the one deliberate
-    "this leaves your machine" exception to YAAP's local-only design, marked
-    accordingly) containing a copyable code-snippet template
-    (`buildColabSnippet()`) that reflects whichever dataset version is selected in its
-    own dropdown. Explicitly a placeholder pending the user's own notebook code.
-
-Both tabs share the `AUG_OVERLAP` map (op key → ultralytics kwarg(s), e.g.
-`hflip → fliplr`) that also powers the Generate view's own snippet feature below — one
-mapping, two consumers, so they can't drift apart on which augmentation corresponds to
-which Ultralytics parameter.
+- **`viewOverview`** — built from three light calls, not the image list: `/quality/health`, `/quality/coverage` (next step and
+  who does it) and `/activity`. A **What's next** card with buttons that fit the stage, a bar of images by status, the class
+  table, recent activity, and (team mode) a per-member table.
+- **`viewImages`** — filter chips with live counts (`QC_FILTERS` / `qcMatch()`; **To review** = `REVIEWABLE`), tiles with
+  open / approve / send-back / erase, **Size** and **Most doubtful first**, **Check labels**. Also the drop bar and the
+  **⋯ Dataset** dialog (`uploadFiles`, `dropZoneHtml`, `wireDropZone`, `datasetDialog`; `#/upload` still opens this page).
+  **Paging:** every long list shows 50 at a time (`pageCount`, `pageSlice`, `pagerHtml`, `mountPager` in `shared/paging.js`;
+  `S.qcPage` resets on a filter or sort change); the image list is gzipped (§3.1) but still fetched whole.
+- **`viewReviewQueue` / `viewQuickReview`** — the review screen: one image filling the window, `review` mode (Accept `A` /
+  Reject `R`, drains the queue) or `approved` mode (browse, revert). One SVG whose `viewBox` is zoomed and panned; labels and
+  outlines are sized in *screen* pixels (`annotationShapesSvg(…, { fontSize, strokePx })`, redrawn when the zoom changes).
+  Overlay prefs persist in `localStorage` (`yaap.reviewView`). Removing a box uses `PUT …/annotations` with `expect_ids`;
+  Accept sends `expect_annotations` and on a 409 re-renders. *Parts* over one session object `R` (`review.js` owns the data and
+  HTML): `createReviewViewer(R)` (`review-viewer.js`: zoom / pan / selection / prefs / chips) and `createReviewDecisions(R)`
+  (`review-decide.js`: accept / reject / send back / remove box / approve all). Keys and their clean-up stay in the entry.
+- **`viewClasses`**, **`viewActivity`** — classes with guidelines and agent policy; the job list (cancel / roll back) and event
+  feed.
+- **`viewAnnotate`** — the canvas editor (§4.4–§4.5). It loads the images — without the approved ones (`MODE.editor.hideApproved`;
+  kept when the hand-off asks for that image or for the `approved` scope; a member's editor uses its own `filterImages`) —
+  builds the HTML and a session object `A`, then
+  creates its parts, each a `createXxx(A)` factory that owns some state and returns what the others may call (`A.saver`,
+  `A.side`, `A.decisions`, `A.walk`, `A.sam`, `A.nav`; `A.editor` is the canvas `Editor`): `annotate-save.js` — dirty state,
+  save / merge / read-only, leaving the page (`dirty`, `editingImage`, `editGen`, `saving`, `serverIds`, `baseline`);
+  `annotate-side.js` — class list, annotation list, classification tag; `annotate-decisions.js` — Approve / Done, Reject, Mark
+  empty; `annotate-walk.js` — the class picker and the find-all / proposals walkthrough (`walk`); `annotate-sam.js` — the SAM
+  strip and prompts; `annotate-nav.js` — Prev / Next and loading an image. Parts call each other only through `A`, when a user
+  acts. **Most uncertain first** (shown once images are ranked) walks by `uncertainty`.
+- **`viewAutolabel`** — six tabs (`setAlTab`, remembered in `S.alTab`): Bootstrap · Run a model · SAM 3 · Active learning ·
+  Weights · **Agent** (red: `.tab-red`, `.tab-red-card` — pictures an agent looks at can leave the machine). All panes are in the
+  DOM, toggled with `hidden`; each is wired by its own function (`wireRunModel`, `wireFindAll`, `wireRanking`, `wireWeights`,
+  `mountBootstrap`). Bootstrap's card is built once per run+status and updated in place by `pollBootstrap()` (1.5 s) so the log
+  stays scrollable and Stop clickable. A running job polls `watchAutolabelJob()` (progress bar + `.logbox`), then
+  `renderAlPreviewGrid()` shows the touched images (same `annotationShapesSvg()` as the review screen) with per-card and bulk
+  "Approve → To review".
+- **`viewGenerate`** — the split / preprocess / augmentation form; every op renders from one `AUG_DEFS` array, so a new op is a
+  one-line addition. The export-format select is hidden for classify projects (COCO has no classification convention).
+- **`viewVersions`** — polls every 3 s while a version is `building`; per-split percentages from `source_images`; **♥ Health**
+  (`healthHtml()`).
+- **`viewTrain`** — three tabs over panes rendered up front (`wireTrainTabs`), one shared job list (`mountTrainJobs`, polled every
+  3.5 s; SSH jobs carry a 🔌 badge). *Local* and *SSH* (`wireLocalTrain`, `wireSshTrain`) expose every Ultralytics `train()`
+  hyperparameter from `TRAIN_HYPERPARAMS` / `TRAIN_AUG_DEFS` (`renderHpRow()`); **every row is opt-in** (`collectTrainExtra()`
+  sends only ticked rows, a `bool3` row is a tri-state select), so nothing silently overrides an Ultralytics default. *Colab*
+  (`wireColab`) is a `.train-colab` card with a red border — the one deliberate "leaves your machine" path. The `AUG_OVERLAP` map
+  (op key → ultralytics kwarg) is shared with Generate's snippet, so the two can't drift apart.
+- **`viewTestModel`** — runs weights over a version's test images, paged through the server.
 
 ### 4.4 `editor.js` — the `Editor` class
 
-A single class wrapping one `<canvas>`. All annotation coordinates are stored in
-**image pixel space**; a `{s, tx, ty}` view transform (scale + pan) is applied only at
-draw time via `toScr()`/`toImg()` — this is what makes zoom/pan free (nothing needs
-re-normalizing when you scroll the wheel).
+One class wrapping one `<canvas>`. All annotation coordinates are in **image pixel space**; a `{s, tx, ty}` view transform is
+applied only at draw time (`toScr()` / `toImg()`), so zoom and pan need no re-normalizing. `Editor` never touches the DOM
+outside its own canvas: it talks to the page through callbacks (`opts.onChange`, `onSelect`, `onToolKey`, `onClassKey`,
+`onSamPrompt`, `onSamAccept`, `onSamFindAll`, `onSamState`, `onPendingShape`, `onHistory`).
 
-- **Tools**: `select` (move/resize via 8 handles for bbox; for polygon: drag a vertex to
-  move it, click an edge to insert a new vertex there — `_hitEdge()`/`_distToSegment()`
-  find the closest point on the boundary within a 7px screen threshold — or click an
-  existing vertex *without dragging* to delete it, floored at 3 vertices so a polygon
-  can never collapse below a triangle), `bbox`, `polygon` (click to add vertices,
-  click-near-first-vertex or double-click or Enter to close), `pan`, `sam`. The
-  click-vs-drag distinction for vertex delete is a simple movement threshold: `_down()`
-  records the mousedown screen position on a vertex hit, `_move()` flags `d.moved = true`
-  once the pointer has traveled more than 4px, and `_up()` only deletes when that flag
-  never got set — so a genuine drag, however small, always moves the vertex rather than
-  removing it.
-- **SAM state** lives on the instance too (`samPts`, `samBox`, `samPending`) rather than
-  in `app.js`, since it has to participate in the same draw loop and hit-testing as real
-  annotations — `_drawSam()` renders pending masks (dashed teal outline), the
-  point/box prompt markers (teal `+` / red `−`), and the in-progress drag box.
-- **Callbacks** (`opts.onChange`, `onSelect`, `onToolKey`, `onClassKey`, `onSamPrompt`,
-  `onSamAccept`, `onSamState`) are how `app.js` stays in sync without the Editor knowing
-  anything about the DOM outside its own canvas — a deliberate boundary: `Editor` never
-  touches `document.querySelector` for anything but its own canvas element.
-- **Keyboard shortcuts** are handled centrally in `_key()`: `V/B/P/H/S` switch tools,
-  `1-9` and `0` (10th class) pick a class — and label a freshly drawn box that waits for one,
-  `Enter` closes a polygon, accepts a pending SAM mask or labels a waiting box with the active
-  class (drawing the next box does the same instead of dropping it), `Esc`
-  clears SAM state or the current draft, `Delete`/`Backspace` removes the selected
-  annotation, `E` (SAM tool) asks for every object like the current box
-  (`onSamFindAll`). Ctrl-click toggles a pending SAM result off/on.
-- **Picking and limits** — a click selects the **smallest** shape under the cursor (a selected one under
-  it stays selected so it can be dragged; **Alt-click** cycles through a stack) — on dense images
-  "the last one drawn" left a third of the boxes unselectable. A drag reports its change once, on
-  mouseup (not per mousemove), and selecting only moves the list highlight. Boxes are clipped to the
-  image on every side; a drag of more than 4 *screen* pixels makes a box (1–4 px objects at high
-  zoom); inside a box smaller than 24 screen px a drag moves it instead of grabbing a handle. A window
-  resize keeps zoom and pan (`_resize()`); only a new image fits. The 2nd mousedown of a double-click
-  doesn't add a polygon point twice.
-- **Undo / redo** — `checkpoint()` stores a JSON snapshot of `anns` just before a change (the editor's own
-  gestures call it, and so does `app.js` before every edit it makes: accepting SAM results, class changes,
-  deletes from the list, *Mark empty*); a drag or click that changed nothing removes its step again
-  (`_dropIfUnchanged`). `undo()`/`redo()` restore a snapshot and go through `onChange`, so the result is
-  autosaved; while a polygon is being drawn, `undo()` removes its last point. `load(img, anns, key)` keeps
-  a history per image key (≤ 100 steps) for the life of the editor; `onHistory` updates the ↶/↷ buttons.
-  Keys: `Ctrl/Cmd+Z`, `Ctrl/Cmd+Shift+Z`, `Ctrl/Cmd+Y`; other `Ctrl` combinations go to the browser.
-- **Walkthrough drawing** — `_drawSam()` also draws the "find all" walkthrough state set
-  by `app.js`: the result under review (`r.cur`) with a yellow glow, labeled results in
-  their class colour (`r.color`/`r.label`), the rest dimmed.
+- **Tools:** `select` (8 handles for a bbox; for a polygon drag a vertex, click an edge to insert one, click a vertex *without
+  dragging* to delete it, never below 3), `bbox`, `polygon` (close by clicking near the first vertex, double-click or Enter),
+  `pan`, `sam`. Click-vs-drag for vertex delete is a 4 px movement threshold (`d.moved`), so a genuine drag always moves.
+- **SAM state** (`samPts`, `samBox`, `samPending`) lives on the instance because it shares the draw loop and hit-testing
+  with real annotations; `_drawSam()` also draws the "find all" walkthrough (current result with a glow, labeled ones in
+  their class colour, the rest dimmed).
+- **Keys** are handled centrally in `_key()`: `V/B/P/H/S` tools, `1–9` / `0` pick a class (and label a freshly drawn box that
+  waits for one), `Enter` closes a polygon / accepts a SAM mask / labels a waiting box, `Esc` clears SAM state or the draft,
+  `Delete` removes the selection, `E` (SAM tool) = find all like the boxed one. Ctrl-click toggles a pending SAM result.
+- **Picking and limits:** a click selects the **smallest** shape under the cursor (Alt-click cycles a stack) — on dense images
+  "the last drawn" left a third of the boxes unselectable. A drag reports its change once, on mouseup. Boxes are clipped to the
+  image; a drag over 4 *screen* px makes a box (1–4 px objects at high zoom); inside a box under 24 screen px a drag moves it
+  instead of grabbing a handle. A resize keeps zoom and pan; only a new image fits.
+- **Undo / redo:** `checkpoint()` snapshots `anns` (JSON) just before a change — the editor's own gestures call it, and so does
+  the page before every edit it makes; a gesture that changed nothing removes its step (`_dropIfUnchanged`). `undo()` / `redo()`
+  go through `onChange`, so the result is autosaved; mid-polygon, `undo()` removes the last point. History is kept per image key
+  (≤ 100 steps) for the life of the editor. `Ctrl/Cmd+Z`, `+Shift+Z`, `+Y`.
 
-**Autosave (`viewAnnotate`)** — edits are saved 700 ms after the last change through one save at a
-time; an edit made while a save is in flight is sent right after it (`editGen`), and only a save
-that covered every edit shows "saved". `go()` / Exit / the rail first save and **stay** on the image
-if the server didn't take it (the save keeps retrying every 5 s); closing the tab with unsaved
-changes asks first and sends them with a `keepalive` request. Saves carry `expect_ids`; on a 409 the
-editor merges (keeps the user's edits, adds what appeared elsewhere, accepts remote deletions only
-of annotations the user didn't touch) and saves again. A SAM answer that arrives after the user
-moved to another image is dropped; clicks made while SAM is busy are sent once it answers.
+**Autosave** (`annotate-save.js`) — edits are saved 700 ms after the last change, one save at a time; an edit made during a
+save is sent right after it (`editGen`) and only a save that covered every edit shows "saved". `go()` / Exit / the rail save
+first and **stay** if the server didn't take it (it keeps retrying every 5 s); closing the tab with unsaved changes asks and
+sends them with a `keepalive` request. Saves carry `expect_ids`; on a 409 the editor merges (keeps the user's edits, adds what
+appeared elsewhere, accepts remote deletions only of annotations the user didn't touch) and saves again; on a 423 the image
+turns read-only. A SAM answer arriving after the user moved to another image is dropped.
 
-### 4.5 SAM-assist flow (frontend half)
+### 4.5 SAM-assist flow (frontend half, `annotate-sam.js` and `annotate-walk.js`)
 
-`viewAnnotate` owns everything SAM-specific that isn't purely canvas-local:
-1. Selecting the `sam` tool lazy-loads `/api/sam/models` once (`initSam()`) and remembers
-   your last-used model variant in `localStorage` (SAM 3 is currently the only backend —
-   SAM 2/MobileSAM support was removed).
-2. Every click/shift-click/box-drag on the canvas fires `onSamPrompt` → `runSamPrompt()`
-   → `callSam()`, which POSTs the accumulated point/box state and stores the returned
-   masks on `editor.samPending`.
-3. `updateSamStrip()` toggles the Accept/Discard buttons and calls
-   `renderSamLabelPick()`, which renders a small floating chip row — one button per
-   project class — positioned via `editor.toScr()` right above the first pending mask's
-   bounding box. **Clicking a chip both labels and accepts in one action**
-   (`acceptSam(clsId)`), immediately hiding itself rather than waiting on the redraw
-   chain. The original Accept button (Enter key) still works too, using whichever class
-   is active in the sidebar — the chip picker is additive, not a replacement.
-4. `acceptSam()` converts each pending mask into a real `Annotation`: for a `detect`
-   project the mask's bbox is used (segmentation → detection downgrade); for `segment`
-   the full polygon is kept. SAM-made annotations are saved with `source: "model"` and
-   the mask's score, even though a person placed them.
-5. A `#samSimplify` range input (`0.001`–`0.03`, default `0.008` — matching the
-   backend's own `SamRequest.simplify` default, which existed before the UI ever
-   exposed it) sits in the SAM strip. Its `oninput` just updates a live label;
-   `onchange` (on release, not every drag tick — one request per intentional change, not
-   per pixel) persists the value to `localStorage` and, if a prompt is currently active
-   (`editor.samPts.length || editor.samBox`), calls `runSamPrompt(editor)` again with
-   the *same* accumulated points/box to re-segment at the new simplification level — no
-   new click required. This is the one place `callSam()`'s request body includes
-   `simplify` at all; every other SAM call path already had the field available on the
-   backend and simply wasn't sending it.
-6. **Warm-up.** Picking the SAM tool calls `POST /api/sam/warmup` in the background
-   (~20 s once), so the first click and the first `E` don't pay the model load.
-7. **"Find all like this" (`E` / the E button).** With a box drawn, `findAllLikeThis()`
-   sends it as an `exemplar` prompt (min score from the strip) and gets every similar
-   object in the image. `startWalk()` then walks the matches one by one
-   (`focusWalk`/`revealBox` pan the canvas so the box isn't under the panel): pick a class
-   (click or `1`–`9`) → next; `Del`/`X` erases a wrong match; `←`/`→` skip; `Enter` keeps
-   the labeled ones (`finishWalk`); `Esc` discards. The class panel sits at a fixed spot
-   bottom-right. The same walkthrough labels generic-find-all proposals
-   (`startProposalWalk()`).
+1. Selecting the `sam` tool lazy-loads `/api/sam/models` once (`init()`), remembers the model variant in `localStorage`, and calls
+   `POST /api/sam/warmup` in the background so the first click doesn't pay the model load. Once SAM is loaded the warm-up
+   returns at once (`sam.is_warm`) — it used to move both copies to RAM and back (5 s) and drop the cached image on every
+   editor open, so the first click after it took 2.6 s instead of 0.2 s.
+2. Every click, shift-click or box drag fires `onSamPrompt` → `run()` → `callSam()`, which POSTs the accumulated point/box set
+   and stores the masks on `editor.samPending`. Clicks made while SAM is busy are re-sent once it answers.
+3. `updateStrip()` toggles Accept/Discard and `renderLabelPick()` shows a chip per class next to the first mask: **clicking a chip
+   labels and accepts in one step** (`accept(clsId)`); the Accept button / Enter still uses the sidebar's active class.
+   `accept()` turns each mask into an annotation — the bbox for a `detect` project, the polygon for `segment` — saved with
+   `source: "model"` and the mask's score, even though a person placed it.
+4. The `#samSimplify` range (0.001–0.03, default 0.008, the backend's own default) updates its label on `input`; on `change` (one
+   request per intentional change) it is stored and, if a prompt is active, re-runs it to re-segment at the new level.
+5. **Find all like this** (`E`): with a box drawn, `findAllLikeThis()` sends it as an `exemplar` prompt and `A.walk.start()` walks
+   the matches (`focusWalk` / `revealBox` glide each one to the middle of the area left of the class panel, zooming in on a
+   tiny one — up to 6× the fitted view — and out for one bigger than the view): pick a class (click or `1–9`) → next; `Del` / `X`
+   erases a wrong match; `←` / `→` skip; `Enter` keeps the labeled ones (`finish`); `Esc` / ✕ do the same (they used to
+   discard). Leaving mid-walk never loses labeled ones: `walk.commit()` runs from `labelPendingShape()` (next image, Exit,
+   rail), `S.flushSave` (closing the tab) and the editor's `onSamClear` hook (another tool, `Esc` — `clearSam()` calls it unless
+   `load()` clears for a new image). The same walkthrough labels generic find-all proposals (`startProposalWalk()`).
+   Both `S` and `E` results go through `alreadyLabeled()`: left out when IoU ≥ 0.7 with an existing shape (outlines as
+   outlines), or when ≥ 90 % of the result lies inside one and fills ≥ 40 % of it — nested smaller objects are kept.
 
 ### 4.6 `yaap.css` — design tokens
 
-Everything themeable is a CSS custom property on `:root` — background/panel/line/text
-colors, the primary accent (`--amber`, currently yellow `#FFD23F` despite the variable
-name — kept for git-diff/compat reasons across theme changes), a secondary teal for
-model/success states, plus `--radius`/`--radius-pill` and the two font stacks. Swapping
-the whole look is a matter of editing ~15 variables at the top of the file; nothing else
-should need to change (see §7 for a caveat about this).
+Everything themeable is a CSS custom property on `:root`: background / panel / line / text colours, the primary accent
+(`--amber`, currently yellow `#FFC531` — the name is kept for compatibility), `--radius` / `--radius-pill` and the two font
+stacks. Swapping the look is a matter of editing the ~20 variables at the top (see §7 for a caveat). Each selector's look
+is stated once, next to its component; the last section of the file holds new components plus the few rules that must come
+after rules above them with the same specificity (e.g. `.btn` padding after `.qr-btn`). Spacing that page templates used to
+write inline is a **layout helper** class (`mt-16` = `margin-top:16px`, `flex-1`, `w-80`, …; `!important`, as the inline style
+they replace beat every component rule); only values computed from data (a class colour, a width in %, a CSS variable) stay
+inline, and so do properties a script sets at run time on an element it finds by id.
 
 ---
 
@@ -905,8 +636,10 @@ should need to change (see §7 for a caveat about this).
 
 `Dockerfile` has two build targets sharing one final shape:
 - **`cpu`** — `python:3.11-slim` + CPU-only torch wheel.
-- **`gpu`** *(default)* — `nvidia/cuda:12.4.1-cudnn-runtime-ubuntu22.04` + CUDA 12.4 torch
-  wheel + `python3.11` from apt.
+- **`gpu`** *(default — the last stage)* — `nvidia/cuda:12.4.1-cudnn-runtime-ubuntu22.04` +
+  CUDA 12.4 torch wheel + `python3.11` from apt.
+The images contain no tests and no test tools; `.dockerignore` keeps tests, tools, notes, docs (except the portable launcher) and `seg_models/` out of the
+  build context.
 
 Both create a non-root `yaap` user (`ARG UID/GID`, default 1000/1000 — override at build
 time to match your host user via `docker-compose.yml`'s `UID`/`GID` env vars) and
@@ -921,8 +654,9 @@ including the actual `uvicorn` process and the optional weight preload.
 `--profile cpu`), both binding `127.0.0.1:8811` only (not reachable from the LAN unless
 you deliberately change that), both mounting `./data` and `./seg_models`.
 `PRELOAD_MODELS` is a space-separated list of Ultralytics asset names downloaded once at
-first boot (`start.sh` → `attempt_download_asset`, default `sam3.pt yolo11n.pt yolo26n.pt` —
-the last one is what ultralytics' AMP check loads before GPU training); `start.sh` also fetches
+first boot (`start.sh` → `attempt_download_asset`, default `sam3.pt yolo11n.pt yolo26n.pt yolo11n-seg.pt yolo11n-cls.pt` —
+`yolo26n.pt` is what ultralytics' AMP check loads before GPU training, the `-seg` / `-cls` ones are Bootstrap's defaults for
+outlines and classification; a training run that cannot download its base model offline says which file is missing); `start.sh` also fetches
 the `Arial.ttf` font every training's dataset check wants. Pretrained aliases always resolve to
 `data/models/<alias>` (`inference.alias_path()`), so preloaded files are used offline and missing
 ones download there — not into the container layer. Set `PRELOAD_MODELS` to `""` to stay fully
@@ -1038,10 +772,10 @@ as long as the names match exactly (case-sensitive, no fuzzy matching).
   `SAM3SemanticPredictor`, used by the `exemplar` prompt type and the find-all job —
   and need ultralytics' CLIP fork installed (§5); without it the error message says how
   to install it.
-- **Declare `let` state before the code that reads it.** `viewAnnotate` once declared
+- **Declare state before the code that reads it.** `viewAnnotate` once declared
   `let walk` after `new Editor(...)`, whose first draw already read it — a temporal-dead-
-  zone `ReferenceError` that left every image blank in every project. Keep state
-  declarations at the top of a view.
+  zone `ReferenceError` that left every image blank in every project. The parts are now created (each with its
+  state declared at its top) *before* the `Editor`, and `A.editor` is set right after it is built.
 - **Training data must be copies.** ultralytics re-saves a JPEG it considers corrupt
   (bytes after the end marker — common on phone photos) *in place* while checking a
   dataset. Hard links would let it rewrite the user's originals; Bootstrap copies.
@@ -1074,7 +808,7 @@ as long as the names match exactly (case-sensitive, no fuzzy matching).
 
 ## 8. Where to extend things
 
-- **New augmentation op** → add one entry to `AUG_DEFS` in `app.js` (name, label, control
+- **New augmentation op** → add one entry to `AUG_DEFS` in `views/generate.js` (name, label, control
   type, range) and handle the same key in `augmenter.build_augment()`. No other file
   needs to change.
 - **New task type** (beyond detect/segment/classify) → touches `ProjectCreate.task_type`
@@ -1094,22 +828,22 @@ as long as the names match exactly (case-sensitive, no fuzzy matching).
   format-agnostic and needs no changes.
 - **New SAM backend** → add an entry to `SAM_MODELS` in `services/sam.py`; the frontend's
   `#samModel` dropdown picks up whatever `/api/sam/models` returns automatically.
-- **New database column** → just add the `Column` to the model in `db.py`; `init_db()`
+- **New database column** → just add the `Column` to the model in `models.py`; `init_db()`
   adds it to existing databases on the next start. Give it a plain `default=` so existing
   rows get a value. Anything else (rename, data fix, unique/primary-key column) → append
-  a function to `MIGRATIONS` in `db.py` and test it on an old database
+  a function to `MIGRATIONS` in `migrations.py` and test it on an old database
   (`tests/test_migrations.py` shows how).
 - **New background job** → if it writes model output to images, snapshot each image's
   status when the job starts and write through `jobs.claim_image()`; call
   `jobs.job_finished()` in its `finally`, so a shutdown deferred while it ran can go
   ahead; and remember that in-process jobs die with the server
   (`fail_interrupted_jobs()` marks them failed at the next start).
-- **New agent tool** → a plain function in `backend/mcp/tools.py` decorated with `@tool()` (or `@tool(read_only=True)`):
+- **New agent tool** → a plain function in the fitting file of `backend/mcp/tools/` decorated with `@tool()` (or `@tool(read_only=True)`):
   it gets a DB session first, checks every id against the project (`_project`, `_image`, `_images`, `_class`,
   `_job`), returns `_ok(...)` / raises `ToolError(code, message, hint)`, and never takes a path. `server.py` registers it
   from the function signature; the docstring becomes the tool description the agent reads. Add it to the table in §9.
 - **New review flag** → add it to `FLAGS` (and to `KEPT` if validation must not clear it) in `services/quality.py`,
-  and to `FLAG_HELP` in `app.js` so the chip has a tooltip.
+  and to `FLAG_HELP` in `views/activity.js` so the chip has a tooltip.
 - **New table that points at a project** → also delete its rows (and any files) in
   `cleanup.delete_project()`.
 
@@ -1118,8 +852,11 @@ as long as the names match exactly (case-sensitive, no fuzzy matching).
 ## 9. Agent interface (MCP)
 
 An optional MCP server lets an AI agent drive YAAP. The split: **the agent plans and reviews, YAAP executes and
-records, a person approves.** It is served at `/mcp` only when `YAAP_MCP=1` is set (otherwise the endpoint does not
-exist and the GUI is unchanged).
+records, a person approves.** The endpoint at `/mcp` is always loaded but answers only while agents are switched on —
+in the app (Auto-label → Agent; `services/agents.py`, a `data/.agents_on` file, `GET`/`PUT /api/system/agents`, no restart)
+or with `YAAP_MCP=1` in the environment (then it can't be switched off in the app). Switched off, every call gets 403 with
+a message saying where to switch it on; the GUI is unchanged either way. `GET /api/system/agents` also reports when an
+agent last called a tool and its client name (`jobs.agent_last_seen`).
 
 **Transport and security.** MCP SDK v2 (`MCPServer`), streamable HTTP, stateless, JSON responses; the session manager
 runs in the app's lifespan. Requests must carry a Host / Origin of this machine (DNS-rebinding protection;
@@ -1140,7 +877,7 @@ cannot change a box a person made without `confirm_manual` (for that specific ch
 classes, and cannot change project settings. Pictures: `agent_visual_access` limits them (full / crops only / none);
 with a hosted agent they leave the machine.
 
-### 9.1 The 33 tools
+### 9.1 The <!-- count:agent-tools -->33<!-- /count --> tools
 
 **Read** — change nothing
 
@@ -1171,8 +908,8 @@ with a hosted agent they leave the machine.
 |---|---|
 | `start_autolabel` | auto-label with a model: `class_map`, `class_conf`, `sample`, `statuses`, `image_ids`, replace options (agent runs never replace a person's boxes unless confirmed) |
 | `score_prompts` | test candidate SAM 3 phrases per class on the people's labeled images; writes nothing |
-| `start_find_all` | label images that have no annotations with each class's saved prompts |
-| `start_bootstrap` | train a small model and label the rest; `mode="fill_missing"`, `fill_class_ids`, `min_f1`, `holdout` for the fill (§3.6) |
+| `start_find_all` | label images that have no annotations with each class's saved prompts; `sample=N` tries them on N images first |
+| `start_bootstrap` | train a small model and label the rest; `mode="fill_missing"`, `fill_class_ids`, `min_f1`, `holdout` for the fill (§3.6); `replace_other_tools` lets a relabel round replace SAM / Run-a-model predictions (a warning says how many images keep them); `pick_route` (default true) compares SAM 3 and the model per class in a fill |
 | `rank_uncertainty` | score how unsure a model is about each image (writes no boxes) |
 | `update_annotations` | add / move / set_class / delete boxes on one image (people's boxes need `confirm_manual`; approved images can't be edited) |
 | `learn_class_rules` | learn each class's count / required / inside rules from the people's labels |
@@ -1236,31 +973,62 @@ shows as reviewed by a person. Prefer the agent tools for agent work.
   4-point polygons — so mixed labeling still exports cleanly.
 - `docker-compose.yml` publishes the port on `127.0.0.1` only; change the mapping if you deliberately want LAN access,
   and put a reverse proxy with auth in front if you do. There are no user accounts.
-- Google Fonts are referenced by the UI; without internet the app falls back to system fonts — everything else is
-  served locally.
 - Boxes and polygons and image classes only: no keypoints, oriented boxes, video, or per-object attributes. Export
   formats: YOLO and COCO.
 - The image list is fetched whole (paging is in the browser); very large projects are comfortable up to a few
   thousand images per page load of the list.
 - The rule checks, held-out scores and class rules are structural aids tuned on small datasets (see
-  `AGENTIC_CHANGES.md` for the thresholds); they never replace a person's review.
+  `services/rules.py` and `services/bootstrap.py` for the thresholds); they never replace a person's review.
+
+---
+
+## 11b. Team mode (members annotate on main through the browser)
+
+Off unless `YAAP_TEAM=1` (`./yaap-team.sh`). One process, two apps:
+
+| App | Where | Listens | Serves |
+|---|---|---|---|
+| main | `backend/app.py` | `127.0.0.1:8811` (unchanged) | everything, plus `routers/team.py` (`/api/team/*`, `/api/projects/{pid}/team/*`) |
+| members | `backend/team_app.py` | `0.0.0.0:8812`, HTTPS, started as a thread from main's lifespan (`services/team/hosting.start_server`) | only `/team/*`, `/static/*` and `/` |
+
+**Tables** (`models.py`): `team_settings` (one row: hosting on/off, certificate, addresses, session secret) · `team_members`
+(name, colour, key hash + last 4 characters, `expires_at`, active/revoked, `last_seen_at`) · `assignments` (image ↔
+member, `state` assigned → submitted → approved, or rejected ↔ submitted, or reclaimed; `round`, `note`, `batch_no`) ·
+`team_events` (the team log) · `annotations.annotator` / `annotation_revisions.annotator` (the member's name).
+
+**Services** (`backend/services/team/`): `locks.py` (who an image is locked for; `LOCKED = assigned, rejected`) ·
+`members.py` (keys: `YAAP-XXXX-…`, 100 random bits, sha256 stored; add / extend / revoke / verify) · `distribute.py`
+(plan → preview / distribute, largest-remainder shares, seeded shuffle, reclaim, progress, `assigned_map` for the image
+list) · `review.py` (`after_status`: approve accepts, fix sends back with the note; coalesced activity lines;
+`approve_all`) · `hosting.py` (switch, addresses, server thread) · `tls.py` (self-signed ECDSA P-256 certificate,
+fingerprint as browsers show it).
+
+**The lock** is enforced in the services, not the UI: `services/annotations.guard()` (every add / change / remove /
+save / restore), `services/status.check_lock()` (every status change), `jobs.claim_image()` (jobs skip assigned images),
+`checks.check_images()` and `rollback_job()` (skip them). Main's routes answer **423** (not 409 — the editor answers 409
+by merging and retrying). The `member` actor (`status.py`) may only set `labeled` and `ready`, including `ready` with no
+boxes ("nothing here").
+
+**The members' app** has its own short list of routes (it does not mount main's routers): login / logout, `me`, the
+member's projects, images, file / thumb, annotations get / put, `done` / `undone`, SAM models / warmup / prompt. Every
+image route goes through `_mine()`: the member's own assignment or **404**. Gate middleware: 503 while hosting is off,
+413 over 20 MB, 403 for a non-GET without the `X-YAAP-Team` header. Session: an HttpOnly + Secure + SameSite=Strict
+cookie signed with the session secret, 12 h; the key's state is re-checked on every request. Login: 10 failures from one
+address → locked 60 s. SAM: click and box prompts only, main's model and device, one running prompt per member.
+
+**Frontend:** `frontend/js/team.js` (main: `viewTeam`, `viewDistribute`) and `frontend/js/member.js`, which the members' app
+injects after `api.js` and which is **the one place that says what is different for a member**: it replaces every `API.*`
+function (unlisted ones reject) so the same editor runs against `/team/*` (same retry and error shape as main's, via
+`API.request`), adds the key page, *Your work* and *My images*, and sets `window.YAAP_MODE`, which `app.js` merges into its
+`MODE` object: `boot`, `home`, `topbar`, `activeRail`, `view`, and `editor` — the annotate page's differences (`filterImages`,
+`showReject`, `approveText` / `approveLabel` / `doneToast`, `teamNote`, `beforeDone`). Main's behaviour is each field's default.
+
+**Not built:** overlap and agreement scores, offline work on a member's own machine, file-based hand-over.
 
 ---
 
 ## 12. Testing
 
-Two suites, neither needs a GPU, weights, an SSH host or your real `data/`: backend `tests/test_*.py` (pytest, 261
-tests) and frontend `tests/frontend/*.test.html` (headless Chrome, 208 checks). What each file checks and how to run
-one test: [TESTS.md](TESTS.md).
-
-```bash
-# backend, against the code as it is now (no rebuild needed)
-docker run --rm -u $(id -u):$(id -g) -e HOME=/tmp \
-  -v $PWD/backend:/app/backend:ro -v $PWD/tests:/app/tests:ro -v $PWD/frontend:/app/frontend:ro \
-  -w /app --entrypoint python yaap:gpu -m pytest tests -q -p no:cacheprovider
-# frontend (needs Chrome or Chromium on the host)
-python3 tests/frontend/run.py            # all;  python3 tests/frontend/run.py review   # one file
-```
-
-To add a frontend test, copy an existing `.test.html`: `t.boot({ routes })` mocks the API, `t.go("#/p/1/<view>")`
-navigates, `t.check(name, condition)` records a result.
+Two suites, neither needs a GPU, weights, an SSH host or your real `data/`: backend `tests/test_*.py` (pytest, <!-- count:backend-tests -->319<!-- /count --> test
+functions) and frontend `tests/frontend/*.test.html` (headless Chrome, <!-- count:frontend-checks -->373<!-- /count --> checks). **`tools/check.sh` runs everything**
+(lint, frontend scripts, doc counts, both suites; also run by CI).

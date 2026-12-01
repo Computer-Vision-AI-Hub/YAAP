@@ -14,8 +14,21 @@ from ..db import DatasetVersion, ModelWeight, Project, TrainJob
 from . import exporter, ssh_runner
 
 
+def run_key(job: TrainJob) -> str:
+    """The run's folder name under data/runs (and on an SSH machine): run_<id>. Runs from before the job tables
+    were merged keep their job_<old id> folders (db.py, migration 4) — run_key is stored for them."""
+    return job.run_key or f"run_{job.id}"
+
+
+def run_dir(job: TrainJob) -> Path:
+    return RUNS_DIR / run_key(job)
+
+
 def start(db, project: Project, version: DatasetVersion, req) -> TrainJob:
-    from .inference import KNOWN_ALIASES, is_rtdetr_arch, resolve_weights
+    from .inference import KNOWN_ALIASES, check_task, is_rtdetr_arch, resolve_weights
+    check_task(req.model_arch, project.task_type, db)   # an InferenceError (a ValueError): wrong-task weights
+    from .inference import announce_download
+    announce_download(db, project.id, req.model_arch)
     is_rtdetr = is_rtdetr_arch(req.model_arch, db)   # check before resolve_weights loses the alias
     arch = resolve_weights(req.model_arch, db)  # 'weight:<id>' → path on disk
     if req.model_arch in KNOWN_ALIASES:         # keep the readable alias; the worker maps it to MODELS_DIR
@@ -38,25 +51,21 @@ def start(db, project: Project, version: DatasetVersion, req) -> TrainJob:
         except ssh_runner.SshError as e:
             raise RuntimeError(str(e))
         params.update(mode="ssh", ssh=settings, local_data_dir=str(vdir))
-    job = TrainJob(project_id=project.id, version_id=version.id,
-                   model_arch=arch, params=json.dumps(params))
-    db.add(job)
-    db.commit()
-
-    if req.mode == "ssh":      # job id is only known after the insert
-        params["local_run_dir"] = str(RUNS_DIR / f"job_{job.id}")
+    from . import jobs
+    job = jobs.open_job(db, project.id, "train", total=1, params=params, cls=TrainJob, status="queued",
+                        version_id=version.id, model_arch=arch)
+    job.run_key = run_key(job)
+    if req.mode == "ssh":      # the folder name is only known after the insert
+        params["local_run_dir"] = str(run_dir(job))
         job.params = json.dumps(params)
-    from . import jobs                                  # it also shows in the unified job list
-    jobs.open_job(db, project.id, "train", total=1, ref_table="train_jobs", ref_id=job.id,
-                  params={"model_arch": req.model_arch, "version_id": version.id, "epochs": req.epochs,
-                          "mode": req.mode})
     db.commit()
     return launch(db, job)
 
 
 def launch(db, job: TrainJob) -> TrainJob:
-    """Start train_worker for an already inserted job; output goes to RUNS_DIR/job_<id>.log."""
-    log_path = RUNS_DIR / f"job_{job.id}.log"
+    """Start train_worker for an already inserted job; output goes to RUNS_DIR/<run_key>.log."""
+    job.run_key = run_key(job)
+    log_path = RUNS_DIR / f"{job.run_key}.log"
     job.log_path = str(log_path)
 
     # the child inherits its own copy of the descriptor, so ours can close now
@@ -71,6 +80,9 @@ def launch(db, job: TrainJob) -> TrainJob:
         )
     job.pid = proc.pid
     job.status = "running"
+    if job.started_at is None:
+        from ..db import now
+        job.started_at = now()
     db.commit()
     return job
 
@@ -164,8 +176,8 @@ def _active_bootstrap(db, job: TrainJob):
     rid = job_params(job).get("bootstrap_run")
     if not rid:
         return None
-    from . import bootstrap                    # imports this module
     from ..db import BootstrapRun
+    from . import bootstrap  # imports this module
     run = db.get(BootstrapRun, rid)
     return run if run and run.status in bootstrap.ACTIVE else None
 
@@ -179,7 +191,8 @@ def stop(db, job: TrainJob):
     if job.status == "running":
         kill_worker(job)
     _ssh_call(job, "kill")
-    job.status = "stopped"
+    from . import jobs
+    jobs.close_job(db, job.id, "cancelled")
     db.commit()
 
 
@@ -214,9 +227,9 @@ def refresh_status(db, job: TrainJob):
     if job.status == "running" and job.pid and not worker_alive(job):
         db.refresh(job)
         if job.status == "running":
-            job.status = "failed"
-            db.commit()
             from . import jobs
+            jobs.close_job(db, job.id, "failed", error="The training worker stopped without finishing.")
+            db.commit()
             jobs.job_finished(db)     # a shutdown that waited for this job can go ahead
     return job
 
@@ -232,6 +245,6 @@ def delete(db, job: TrainJob, remote: bool = False):
         Path(job.log_path).unlink(missing_ok=True)
     if job.weights_path:
         db.query(ModelWeight).filter(ModelWeight.path == job.weights_path).delete(synchronize_session=False)
-    shutil.rmtree(RUNS_DIR / f"job_{job.id}", ignore_errors=True)
+    shutil.rmtree(run_dir(job), ignore_errors=True)
     db.delete(job)
     db.commit()

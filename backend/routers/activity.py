@@ -4,7 +4,7 @@ from sqlalchemy.orm import Session
 
 from ..db import Event, get_db
 from ..services import jobs
-from .projects import project_or_404
+from ..web import project_or_404
 
 router = APIRouter(prefix="/api/projects/{pid}/activity", tags=["activity"])
 

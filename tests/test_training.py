@@ -5,7 +5,6 @@ this suite deliberately doesn't depend on (see README's Testing section) —
 so jobs are seeded directly in the DB, matching the pattern in
 test_system.py's TrainJob tests.
 """
-from backend.config import RUNS_DIR
 from backend.db import ModelWeight, SessionLocal, TrainJob
 
 
@@ -15,7 +14,8 @@ def _seed_job(pid, status="done", with_weights=True):
         job = TrainJob(project_id=pid, version_id=1, model_arch="yolo11n.pt", status=status)
         db.add(job)
         db.commit()
-        run_dir = RUNS_DIR / f"job_{job.id}"
+        from backend.services.trainer import run_dir as job_run_dir
+        run_dir = job_run_dir(job)
         (run_dir / "weights").mkdir(parents=True, exist_ok=True)
         weights_path = str(run_dir / "weights" / "best.pt")
         if with_weights:

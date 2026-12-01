@@ -13,8 +13,10 @@ from pathlib import Path
 import cv2
 import yaml
 
-from ..db import Annotation, DatasetVersion, ImageAsset, LabelClass, Project
-from . import augmenter, storage
+from ..db import DatasetVersion, ImageAsset, LabelClass, Project
+from ..log import log
+from . import augmenter, geometry, storage
+from .sources import source_key
 
 
 def _valid_geometry(kind: str, d: dict) -> bool:
@@ -46,18 +48,35 @@ def _ann_dicts(image: ImageAsset, bad: list | None = None) -> list[dict]:
 
 
 def _split_images(images, splits: dict[str, float], seed=1337):
-    """Respect manual pins (image.split), randomize the rest by ratio."""
+    """Respect manual pins (image.split), split the rest by ratio — copies of one photo (see sources.py) stay
+    together, in the split where one of them is already pinned, or else wherever the group is dealt."""
     rng = random.Random(seed)
-    pinned = {s: [im for im in images if im.split == s] for s in ("train", "val", "test")}
-    rest = [im for im in images if im.split not in ("train", "val", "test")]
-    rng.shuffle(rest)
-    total = sum(max(splits.get(s, 0), 0) for s in ("train", "val", "test")) or 1.0
+    names = ("train", "val", "test")
+    pinned = {s: [im for im in images if im.split == s] for s in names}
+    rest = [im for im in images if im.split not in names]
+    total = sum(max(splits.get(s, 0), 0) for s in names) or 1.0
     n = len(rest)
-    n_train = round(n * splits.get("train", 0) / total)
-    n_val = round(n * splits.get("val", 0) / total)
-    pinned["train"] += rest[:n_train]
-    pinned["val"] += rest[n_train:n_train + n_val]
-    pinned["test"] += rest[n_train + n_val:]
+    want = {"train": round(n * splits.get("train", 0) / total), "val": round(n * splits.get("val", 0) / total)}
+    want["test"] = n - want["train"] - want["val"]
+    home: dict[str, str] = {}                              # source photo -> the split its pinned copies are in
+    for s in names:
+        for im in pinned[s]:
+            k = source_key(im.filename)
+            if k:
+                home.setdefault(k, s)
+    groups: dict[object, list] = {}
+    for im in rest:
+        k = source_key(im.filename)
+        groups.setdefault(k if k else ("one", im.id), []).append(im)
+    order = list(groups.items())
+    rng.shuffle(order)
+    got = {s: 0 for s in names}
+    for key, members in order:
+        s = home.get(key) if isinstance(key, str) else None
+        if s is None:                                      # the split furthest below its share (train wins ties)
+            s = max(names, key=lambda x: (want[x] - got[x], -names.index(x)))
+        pinned[s] += members
+        got[s] += len(members)
     return pinned
 
 
@@ -101,10 +120,13 @@ def _coco_ann(a: dict, class_idx: dict[int, int]) -> dict | None:
         xs = [p[0] for p in pts]; ys = [p[1] for p in pts]
         bbox = [min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys)]
         seg = [[coord for p in pts for coord in p]]
+        area = geometry.area(pts)                       # the mask's area (COCO's size buckets and mask AP use it)
     else:
         return None
+    if a["kind"] == "bbox":
+        area = bbox[2] * bbox[3]
     return {"category_id": ci + 1, "bbox": [round(v, 2) for v in bbox],
-            "area": round(bbox[2] * bbox[3], 2), "iscrowd": 0, "segmentation": seg}
+            "area": round(area, 2), "iscrowd": 0, "segmentation": seg}
 
 
 def _write_coco_json(path: Path, entries: list[tuple[str, int, int, list[dict]]],
@@ -154,8 +176,8 @@ def generate(db, project: Project, version: DatasetVersion) -> dict:
     pre = augmenter.compose(augmenter.build_preprocess(cfg.get("preprocess", {})), with_targets=True)
     aug_ops = cfg.get("augment", {}).get("ops", {})
     multiplier = max(1, int(cfg.get("augment", {}).get("multiplier", 1)))
-    aug = augmenter.compose(augmenter.build_preprocess(cfg.get("preprocess", {})) +
-                            augmenter.build_augment(aug_ops), with_targets=True) \
+    aug = augmenter.compose_staged(augmenter.build_preprocess(cfg.get("preprocess", {})),
+                                   augmenter.build_augment(aug_ops)) \
         if multiplier > 1 and aug_ops else None
 
     split_map = _split_images(images, cfg.get("splits", {}))
@@ -357,6 +379,7 @@ def build_version(pid: int, vid: int):
         v.stats = json.dumps(stats)
         v.status = "ready"
     except Exception as e:
+        log.exception("building version %s failed", vid)
         v = db.get(DatasetVersion, vid)
         if v:
             v.status = "failed"

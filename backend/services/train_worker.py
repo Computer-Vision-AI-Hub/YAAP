@@ -13,8 +13,28 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from backend.config import RUNS_DIR                      # noqa: E402
-from backend.db import SessionLocal, TrainJob, ModelWeight, init_db  # noqa: E402
+from backend.config import RUNS_DIR  # noqa: E402
+from backend.db import ModelWeight, SessionLocal, TrainJob, init_db  # noqa: E402
+from backend.services import jobs as jobs_svc  # noqa: E402
+from backend.services.trainer import run_key  # noqa: E402
+
+
+def _download_failure(job, e: Exception) -> str:
+    """The base model is not on disk and could not be fetched (offline): say what to do, not just "see the log"."""
+    text = f"{type(e).__name__}: {e}"
+    if "Download failure" not in text and "Environment may be offline" not in text and type(e).__name__ != "ConnectionError":
+        return ""
+    name = Path(str(job.model_arch)).name
+    return (f"'{name}' is not on this computer and could not be downloaded — is YAAP offline? Download it elsewhere and "
+            "upload it under Auto-label → Weights, or copy it into data/models (or add it to PRELOAD_MODELS).")
+
+
+def _finish(db, job, status: str, error: str = ""):
+    """End the run through the job list (a stopped run stays cancelled), so it gets its finish time and event."""
+    if status == "done":
+        job.processed = 1
+    jobs_svc.close_job(db, job.id, status, error=error)
+    db.commit()
 
 
 def run_ssh(db, job, params):
@@ -26,8 +46,7 @@ def run_ssh(db, job, params):
         if error:
             raise RuntimeError(error)
         job.weights_path = str(best)
-        job.status = "done"
-        db.commit()
+        _finish(db, job, "done")
         arch_label = f"rtdetr:{Path(job.model_arch).name}" if params.get("is_rtdetr") else job.model_arch
         db.add(ModelWeight(project_id=job.project_id,
                            name=f"{job.model_arch.replace('.pt','')} · job {job.id} (best, ssh)",
@@ -37,10 +56,7 @@ def run_ssh(db, job, params):
         print("YAAP: training finished OK")
     except Exception:
         traceback.print_exc()
-        db.refresh(job)
-        if job.status != "stopped":
-            job.status = "failed"
-            db.commit()
+        _finish(db, job, "failed", "Training on the remote machine failed — see the log.")   # unless stopped
         sys.exit(1)
 
 
@@ -90,14 +106,13 @@ def main():
             patience=int(params.get("patience", 10)),
             device=device,
             project=str(RUNS_DIR),
-            name=f"job_{job.id}",
+            name=run_key(job),
             exist_ok=True,
             **params.get("extra", {}),
         )
         best = Path(results.save_dir) / "weights" / "best.pt"
         job.weights_path = str(best) if best.exists() else ""
-        job.status = "done"
-        db.commit()
+        _finish(db, job, "done")
 
         if best.exists():
             arch_label = f"rtdetr:{Path(job.model_arch).name}" if is_rtdetr else job.model_arch
@@ -109,13 +124,13 @@ def main():
             db.commit()
             weight_id = w.id
         print("YAAP: training finished OK")
-    except Exception:
+    except Exception as e:
         traceback.print_exc()
-        job.status = "failed"
-        db.commit()
+        offline = _download_failure(job, e)
+        _finish(db, job, "failed", offline or "Training failed — see the log.")   # unless it was stopped
         if bootstrap_run:
             from backend.services import bootstrap
-            bootstrap.fail(db, bootstrap_run, "Training failed — see the training log on the Train page.")
+            bootstrap.fail(db, bootstrap_run, offline or "Training failed — see the training log on the Train page.")
         sys.exit(1)
 
     if bootstrap_run:

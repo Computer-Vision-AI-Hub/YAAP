@@ -5,17 +5,24 @@ from sqlalchemy.orm import Session
 
 from ..db import AutolabelJob, BootstrapRun, ModelWeight, get_db
 from ..schemas import BootstrapRequest
+from ..serializers import serialize_autolabel_job
 from ..services import bootstrap
-from .models import serialize_autolabel_job
-from .projects import project_or_404
+from ..web import project_or_404
 
 router = APIRouter(prefix="/api/projects/{pid}/bootstrap", tags=["bootstrap"])
+
+
+def shown_status(r: BootstrapRun) -> str:
+    """The Auto-label page's words for a round: the step it is in while it runs, "stopped" for a cancelled one."""
+    if r.status in bootstrap.ACTIVE:
+        return r.phase or "training"
+    return {"cancelled": "stopped", "partial": "done", "interrupted": "failed", "rolled_back": "done"}.get(r.status, r.status)
 
 
 def serialize_run(db: Session, r: BootstrapRun) -> dict:
     aj = db.get(AutolabelJob, r.autolabel_job_id) if r.autolabel_job_id else None
     w = db.get(ModelWeight, r.weight_id) if r.weight_id else None
-    return {"id": r.id, "round": r.round, "status": r.status, "message": r.message, "error": r.error,
+    return {"id": r.id, "round": r.round, "status": shown_status(r), "job_status": r.status, "message": r.message, "error": r.error,
             "model_arch": r.model_arch, "epochs": r.epochs, "epoch": r.epoch,
             "train_images": r.train_images, "target_images": r.target_images,
             "train_job_id": r.train_job_id, "weight_id": r.weight_id, "weight_name": w.name if w else None,

@@ -5,14 +5,14 @@ import zipfile
 import cv2
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
-from starlette.background import BackgroundTask
 from sqlalchemy.orm import Session
+from starlette.background import BackgroundTask
 
-from ..db import DatasetVersion, ImageAsset, SessionLocal, get_db
+from ..config import PALETTE
+from ..db import DatasetVersion, get_db
 from ..schemas import AugmentPreviewRequest, MergeRequest, VersionCreate
 from ..services import augmenter, exporter, health, importer, storage
-from .images import _img
-from .projects import PALETTE, project_or_404
+from ..web import image_or_404, project_or_404
 
 router = APIRouter(prefix="/api/projects/{pid}", tags=["datasets"])
 
@@ -20,7 +20,7 @@ router = APIRouter(prefix="/api/projects/{pid}", tags=["datasets"])
 @router.post("/augment/preview")
 def augment_preview(pid: int, req: AugmentPreviewRequest, db: Session = Depends(get_db)):
     """Returns a zip-free multi-image preview: a single JPEG contact sheet."""
-    im = _img(db, pid, req.image_id)
+    im = image_or_404(db, pid, req.image_id)
     img = augmenter.load_bgr(str(storage.image_path(pid, im.filename)))
     pipeline = augmenter.compose(augmenter.build_augment(req.ops), with_targets=False)
     tiles = []
@@ -103,11 +103,10 @@ def create_version(pid: int, body: VersionCreate, background: BackgroundTasks,
     v = DatasetVersion(project_id=pid, name=body.name or f"v{len(p.versions) + 1}",
                        config=json.dumps(body.model_dump()), status="building")
     db.add(v); db.commit()
-    background.add_task(_build_version, pid, v.id)
+    background.add_task(exporter.build_version, pid, v.id)
     return serialize_version(v)
 
 
-_build_version = exporter.build_version
 
 
 @router.get("/versions/{vid}/download")

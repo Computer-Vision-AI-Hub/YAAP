@@ -81,9 +81,10 @@ def test_update_and_delete_class(client):
 
 
 def test_project_list_counts_and_constant_query_count(client):
-    from sqlalchemy import event
-    from backend.db import engine
     from conftest import make_png_bytes
+    from sqlalchemy import event
+
+    from backend.db import engine
 
     pid = client.post("/api/projects", json={"name": "P", "task_type": "detect"}).json()["id"]
     cid = client.post(f"/api/projects/{pid}/classes", json={"name": "cat"}).json()["id"]
@@ -155,10 +156,11 @@ def test_deleting_a_project_removes_everything_it_owns(client):
         job = TrainJob(project_id=pid, version_id=0, model_arch="yolo11n.pt", status="done")
         db.add(job)
         db.commit()
-        run = RUNS_DIR / f"job_{job.id}"
+        from backend.services.trainer import run_dir
+        run = run_dir(job)
         (run / "weights").mkdir(parents=True)
         (run / "weights" / "best.pt").write_bytes(b"w")
-        log = RUNS_DIR / f"job_{job.id}.log"
+        log = RUNS_DIR / f"{run.name}.log"
         log.write_text("log")
         job.weights_path, job.log_path = str(run / "weights" / "best.pt"), str(log)
         upload = MODELS_DIR / f"{name}_upload.pt"
@@ -187,6 +189,7 @@ def test_deleting_a_project_removes_everything_it_owns(client):
 
 def test_deleting_a_project_stops_its_running_training(client):
     import signal
+
     from backend.db import SessionLocal, TrainJob
     pid = client.post("/api/projects", json={"name": "P"}).json()["id"]
     db = SessionLocal()
@@ -220,3 +223,18 @@ def test_deleting_a_project_keeps_a_weight_file_another_project_uses(client):
     client.delete(f"/api/projects/{a}")
     assert shared.exists()
     shared.unlink()
+
+
+def test_deleting_a_class_leaves_no_labeled_image_without_labels(client):
+    from conftest import create_project
+    pid, (a, b), (i1, i2, i3) = create_project(client, classes=("a", "b"), n_images=3)
+    box = lambda c: {"class_id": c, "kind": "bbox", "data": {"x": 1, "y": 1, "w": 9, "h": 9}}      # noqa: E731
+    for iid, cls in ((i1, [a]), (i2, [a, b]), (i3, [b])):
+        client.put(f"/api/projects/{pid}/images/{iid}/annotations", json={"annotations": [box(c) for c in cls]})
+    client.patch(f"/api/projects/{pid}/images/{i3}", json={"status": "approved"})
+    assert client.delete(f"/api/projects/{pid}/classes/{a}").status_code == 200
+    st = {im["id"]: (im["status"], im["annotation_count"]) for im in client.get(f"/api/projects/{pid}/images").json()}
+    assert st[i1] == ("new", 0) and st[i2] == ("labeled", 1) and st[i3] == ("approved", 1)
+    assert client.delete(f"/api/projects/{pid}/classes/{b}").status_code == 200
+    st = {im["id"]: im["status"] for im in client.get(f"/api/projects/{pid}/images").json()}
+    assert set(st.values()) == {"new"}                        # even an approved one that lost its only label

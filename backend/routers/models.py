@@ -8,9 +8,9 @@ from sqlalchemy.orm import Session
 from ..config import MODELS_DIR, PRETRAINED_MODELS, RFDETR_VARIANTS, RTDETR_VARIANTS
 from ..db import AutolabelJob, ImageAsset, ImageScore, ModelWeight, get_db
 from ..schemas import InferenceRequest, ScoreRequest, TestModelRequest
-from ..services import autolabel, inference, jobs, storage  # noqa: F401  (tests patch these through here)
-from .images import serialize_image
-from .projects import project_or_404
+from ..serializers import serialize_ann, serialize_autolabel_job, serialize_image
+from ..services import agents, autolabel, inference, jobs  # noqa: F401  (inference: tests patch it through here)
+from ..web import project_or_404
 
 router = APIRouter(prefix="/api", tags=["models"])
 
@@ -30,6 +30,9 @@ def list_models(pid: int = 0, task: str = "detect", db: Session = Depends(get_db
         "rfdetr": RFDETR_VARIANTS if (task == "detect") else [],
         "rfdetr_available": rfdetr_ok,
         "rtdetr": RTDETR_VARIANTS if (task == "detect") else [],  # ships in ultralytics, always available
+        # pretrained names already on this computer — the others are downloaded on first use (once)
+        "downloaded": [m for m in PRETRAINED_MODELS.get(task, []) + (RTDETR_VARIANTS if task == "detect" else [])
+                       if inference.alias_present(m)],
         "weights": [{"id": w.id, "name": w.name, "arch": w.arch, "task": w.task,
                      "source": w.source} for w in weights if w.task == task or not w.task],
     }
@@ -53,14 +56,10 @@ def upload_weight(file: UploadFile, name: str = "", task: str = "detect",
     return {"id": w.id, "name": w.name}
 
 
-serialize_autolabel_job = autolabel.serialize_autolabel_job
-_run_autolabel = autolabel.run            # (kept under their old names for callers and tests)
-_run_scoring = autolabel.run_scoring
-UNCHECKED_STATUSES = autolabel.UNCHECKED_STATUSES
 
 
 def _http(e: autolabel.AutolabelError) -> HTTPException:
-    return HTTPException(404 if e.code == "VERSION_NOT_FOUND" else 400, str(e))
+    return HTTPException(404 if e.code == "VERSION_NOT_FOUND" else 409 if e.code == "JOB_RUNNING" else 400, str(e))
 
 
 @router.post("/projects/{pid}/autolabel")
@@ -116,8 +115,6 @@ def autolabel_preview(pid: int, jid: int, db: Session = Depends(get_db)):
     job = db.get(AutolabelJob, jid)
     if not job or job.project_id != pid:
         raise HTTPException(404, "Job not found")
-    from .annotations import serialize_ann
-    from .images import serialize_image
     ids = json.loads(job.labeled_image_ids or "[]")
     images = db.query(ImageAsset).filter(ImageAsset.id.in_(ids)).all()
     images.sort(key=lambda im: ids.index(im.id))
@@ -139,13 +136,29 @@ def test_model(pid: int, req: TestModelRequest, db: Session = Depends(get_db)):
     return out
 
 
+@router.get("/system/agents")
+def agents_status():
+    """Whether agents (MCP) may connect, the address to give them, and when one last did something."""
+    return agents.status()
+
+
+class AgentsSwitch(BaseModel):
+    enabled: bool
+
+
+@router.put("/system/agents")
+def agents_switch(body: AgentsSwitch):
+    """Switch agents on or off — takes effect at once, no restart. Off refuses every agent call."""
+    agents.set_on(body.enabled)
+    return agents.status()
+
+
 @router.get("/system/device")
 def device_info():
     return inference.torch_info()
 
 
 # Host-side auto-shutdown 
-LEAVE_MARKER = jobs.LEAVE_MARKER
 
 
 @router.post("/system/leaving")

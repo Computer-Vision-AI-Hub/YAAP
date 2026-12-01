@@ -3,6 +3,7 @@ overrides in Project.settings; anything not overridden comes from DEFAULTS."""
 from __future__ import annotations
 
 import json
+import math
 
 DEFAULTS = {
     # model_only: structural checks only · agent_review: an agent triages · full_review: + only a person approves
@@ -20,6 +21,9 @@ DEFAULTS = {
     "confirm_scope_above": 100,
     "auto_accept": {"enabled": False, "min_precision": 0.98, "min_samples_per_class": 200, "audit_rate": 0.05},
 }
+_RANGES = {"max_images_per_agent_job": (1, 100000), "visual_review_budget_images": (0, 100000),
+           "confirm_scope_above": (0, 1000000), "auto_accept.min_precision": (0, 1),
+           "auto_accept.min_samples_per_class": (1, 1000000), "auto_accept.audit_rate": (0, 1)}
 _CHOICES = {"review_mode": ("model_only", "agent_review", "full_review"),
             "agent_visual_access": ("off", "crops_only", "full")}
 
@@ -34,11 +38,12 @@ def get(project) -> dict:
     except ValueError:
         stored = {}
     out = json.loads(json.dumps(DEFAULTS))
+    finite = lambda v: not (isinstance(v, float) and not math.isfinite(v))            # noqa: E731  (an old NaN → default)
     for k, v in stored.items():
-        if k not in out:
+        if k not in out or not finite(v):
             continue
         if isinstance(out[k], dict) and isinstance(v, dict):
-            out[k].update({kk: vv for kk, vv in v.items() if kk in out[k]})
+            out[k].update({kk: vv for kk, vv in v.items() if kk in out[k] and finite(vv)})
         else:
             out[k] = v
     return out
@@ -49,8 +54,12 @@ def _check(key: str, value, default):
         if not isinstance(value, bool):
             raise SettingsError(f"{key} must be true or false")
     elif isinstance(default, (int, float)):
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
-            raise SettingsError(f"{key} must be a number ≥ 0")
+        lo, hi = _RANGES.get(key, (0, 1e12))
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) \
+                or not lo <= value <= hi:
+            raise SettingsError(f"{key} must be a number from {lo} to {hi}")
+        if isinstance(default, int) and value != int(value):
+            raise SettingsError(f"{key} must be a whole number")
     elif key in _CHOICES and value not in _CHOICES[key]:
         raise SettingsError(f"{key} must be one of: {', '.join(_CHOICES[key])}")
 

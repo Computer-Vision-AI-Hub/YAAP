@@ -7,7 +7,7 @@ description: Annotate, auto-label and review image datasets in a local YAAP inst
 
 YAAP is a local image-annotation platform. **You plan and review. YAAP executes and
 records. A person approves.** You reach it through its MCP server
-(`http://127.0.0.1:8811/mcp`, enabled with `YAAP_MCP=1`); you never write label files,
+(`http://127.0.0.1:8811/mcp`, switched on in YAAP under Auto-label → Agent); you never write label files,
 touch image files or talk to its database.
 
 ## Workflow

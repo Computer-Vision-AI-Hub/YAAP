@@ -128,3 +128,45 @@ def test_no_approved_images_raises(client):
     assert v["id"] == vid
     assert v["status"] == "failed"
     assert "no approved images" in v["stats"]["error"].lower()
+
+
+def test_coco_area_of_an_outline_is_the_outlines_area(client):
+    import json
+    pid, cid, _ = _annotated_project(client, task_type="segment", n_images=1)       # a 40 x 40 square
+    v = _create_version(client, pid, format="coco", splits={"train": 1, "val": 0, "test": 0},
+                        preprocess={"resize": 100, "mode": "stretch", "grayscale": False})
+    coco = json.loads((_version_dir(pid, v["id"]) / "train" / "_annotations.coco.json").read_text())
+    a = coco["annotations"][0]
+    assert a["area"] == 1600 and a["bbox"] == [10, 10, 40, 40]
+    # a triangle: half of its bounding box
+    pid, cid, (iid,) = _annotated_project(client, task_type="segment", n_images=1)
+    client.put(f"/api/projects/{pid}/images/{iid}/annotations", json={"annotations": [
+        {"class_id": cid, "kind": "polygon", "data": {"points": [[10, 10], [50, 10], [10, 50]]}}]})
+    client.patch(f"/api/projects/{pid}/images/{iid}", json={"status": "approved"})
+    v = _create_version(client, pid, format="coco", splits={"train": 1, "val": 0, "test": 0},
+                        preprocess={"resize": 100, "mode": "stretch", "grayscale": False})
+    coco = json.loads((_version_dir(pid, v["id"]) / "train" / "_annotations.coco.json").read_text())
+    assert coco["annotations"][0]["area"] == 800 and coco["annotations"][0]["bbox"] == [10, 10, 40, 40]
+
+
+def test_flipped_and_rotated_copies_keep_polygons_exact():
+    """The augmentation library counts a keypoint as a pixel index (x -> w-1-x); YAAP's outlines are continuous (x -> w-x)."""
+    import albumentations as A
+    import numpy as np
+
+    from backend.services import augmenter
+    img = np.zeros((60, 100, 3), dtype=np.uint8)                              # 100 wide, 60 high
+    ann = [{"kind": "polygon", "class_id": 1, "data": {"points": [[10, 5], [40, 5], [40, 20], [10, 20]]}}]
+    pipe = augmenter.compose_staged([], [A.HorizontalFlip(p=1)])
+    _, out = augmenter.apply(pipe, img, ann)
+    assert out[0]["data"]["points"] == [[90, 5], [60, 5], [60, 20], [90, 20]]
+    pipe = augmenter.compose_staged([], [A.VerticalFlip(p=1)])
+    _, out = augmenter.apply(pipe, img, ann)
+    assert out[0]["data"]["points"] == [[10, 55], [40, 55], [40, 40], [10, 40]]
+    pipe = augmenter.compose_staged([A.Resize(30, 50)], [A.HorizontalFlip(p=1)])   # a resize stays exact (x * 0.5)
+    _, out = augmenter.apply(pipe, img, ann)
+    assert out[0]["data"]["points"] == [[45, 2.5], [30, 2.5], [30, 10], [45, 10]]
+    # a point on the right / bottom edge is kept there
+    edge = [{"kind": "polygon", "class_id": 1, "data": {"points": [[0, 0], [100, 0], [100, 60], [0, 60]]}}]
+    _, out = augmenter.apply(augmenter.compose_staged([A.Resize(60, 100)], [A.HorizontalFlip(p=1)]), img, edge)
+    assert sorted(out[0]["data"]["points"]) == [[0, 0], [0, 60], [100, 0], [100, 60]]

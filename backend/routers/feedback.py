@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from ..db import get_db
 from ..services import feedback
-from .projects import project_or_404
+from ..web import project_or_404
 
 router = APIRouter(prefix="/api/projects/{pid}/feedback", tags=["feedback"])
 

@@ -3,7 +3,6 @@ import io
 import zipfile
 
 import pytest
-
 from conftest import make_png_bytes
 
 SEG_LINE = "0 0.1 0.2 0.5 0.2 0.5 0.6 0.1 0.6\n"   # polygon
@@ -47,3 +46,23 @@ def test_boxes_become_rectangles_in_segment_project(client):
     assert len(anns) == 1 and anns[0]["kind"] == "polygon"
     flat = [v for pt in anns[0]["data"]["points"] for v in pt]
     assert flat == pytest.approx([30, 20, 70, 20, 70, 30, 30, 30])
+
+
+def test_unusable_label_lines_are_skipped_and_reported(client):
+    """nan / zero-size / outside-the-image lines must not be stored: they broke every read of the project."""
+    lines = ("0 nan 0.5 0.2 0.2\n0 0.5 0.5 0 0\n0 1.5 0.5 0.2 0.2\n0 0.5 0.5 inf 0.2\n"
+             "0 0.95 0.5 0.2 0.2\n" + BOX_LINE)                       # the last two are fine (one is clipped)
+    pid = client.post("/api/projects", json={"name": "P", "task_type": "detect"}).json()["id"]
+    r = client.post(f"/api/projects/{pid}/import",
+                    files={"file": ("d.zip", _roboflow_zip(lines), "application/zip")})
+    assert r.status_code == 200
+    assert r.json()["label_lines_skipped"] == 8                       # 4 bad lines x 2 images
+    ims = client.get(f"/api/projects/{pid}/images").json()
+    for im in ims:
+        a = client.get(f"/api/projects/{pid}/images/{im['id']}/annotations")
+        assert a.status_code == 200 and len(a.json()) == 2
+        for x in a.json():
+            d = x["data"]
+            assert d["w"] > 0 and d["h"] > 0 and d["x"] + d["w"] <= 100.001
+    assert client.get(f"/api/projects/{pid}/quality/health").status_code == 200
+    assert client.get(f"/api/projects/{pid}/quality/coverage").status_code == 200
