@@ -1,0 +1,86 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>images-delete</title>
+<script src="harness.js"></script>
+<script>
+// Deleting unusable images: Select mode on the Images page (tick, shift-click a run, select all, delete) and
+// 🗑 Delete image in the editor, which moves on to the next image.
+test(async t => {
+  const PROJECT = { id: 1, name: "P", task_type: "detect", image_count: 5, annotated_count: 1,
+    classes: [{ id: 1, name: "cat", color: "#f00" }] };
+  let IMAGES = [1, 2, 3, 4, 5].map(id => ({ id, filename: `i${id}.png`, width: 100, height: 100,
+    status: "new", annotation_count: id === 2 ? 3 : 0, split: "" }));
+  const posts = [], dels = [];
+  let skip = [];                                         // ids the server keeps (a team member has them)
+  await t.boot({ routes: [
+    ["GET", /\/api\/projects$/, () => []],
+    ["GET", /\/api\/projects\/1$/, () => ({ ...PROJECT, image_count: IMAGES.length })],
+    ["GET", /\/images$/, () => IMAGES.map(x => ({ ...x }))],
+    ["GET", /\/images\/\d+\/annotations$/, () => []],
+    ["PUT", /\/images\/\d+\/annotations$/, () => ({ annotations: [], status: "new" })],
+    ["POST", /\/images\/delete$/, (u, b) => {
+      posts.push(b.ids);
+      const deleted = b.ids.filter(i => !skip.includes(i));
+      IMAGES = IMAGES.filter(im => !deleted.includes(im.id));
+      return { deleted, skipped: b.ids.filter(i => skip.includes(i)).map(id => ({ id, reason: "assigned to Ana — reclaim it first" })) };
+    }],
+    ["DELETE", /\/images\/(\d+)$/, u => { const id = +u.match(/images\/(\d+)$/)[1]; dels.push(id);
+      IMAGES = IMAGES.filter(im => im.id !== id); return { ok: true }; }],
+  ] });
+  const q = s => document.querySelector(s), qa = s => [...document.querySelectorAll(s)];
+  const tile = id => q(`.qc-tile[data-id="${id}"]`);
+  const click = (el, shiftKey = false) => el.dispatchEvent(new MouseEvent("click", { bubbles: true, shiftKey }));
+  let asked = []; const realConfirm = window.confirm;
+  window.confirm = msg => { asked.push(msg); return false; };
+
+  S.qcFilter = "new"; await t.go("#/p/1/images");
+  t.check("no selection bar until Select is pressed", !q("#qcSelBar") && !q(".qc-check"));
+  q("#qcSelect").click();
+  t.check("Select shows the bar and a tick box on every tile", !!q("#qcSelBar") && qa(".qc-check").length === 5);
+  t.check("Delete is disabled with nothing ticked", q("#qcDelete").disabled);
+  click(tile(1));
+  t.check("clicking a tile ticks it (and doesn't open it)", tile(1).classList.contains("selected") && location.hash === "#/p/1/images");
+  click(tile(4), true);
+  t.check("shift-click ticks the run in between", [1, 2, 3, 4].every(i => tile(i).classList.contains("selected")) && !tile(5).classList.contains("selected"));
+  t.check("the bar counts them", q("#qcSelCount").textContent === "4 selected" && q("#qcDelete").textContent.includes("Delete 4 images"));
+  click(tile(3));
+  t.check("clicking a ticked tile unticks it", !tile(3).classList.contains("selected"));
+
+  q("#qcDelete").click(); await t.sleep(50);
+  t.check("Delete asks first, says it is for good and how many have annotations",
+    asked.length === 1 && asked[0].includes("3 image(s)") && asked[0].includes("1 of them have annotations") && asked[0].includes("can't be undone"), asked);
+  t.check("…and No deletes nothing", posts.length === 0);
+
+  window.confirm = () => true;
+  q("#qcDelete").click(); await t.sleep(80);
+  t.check("Yes sends the ticked ids in one request", posts.length === 1 && posts[0].join() === "1,2,4", posts);
+  t.check("the deleted tiles are gone", qa(".qc-tile").map(x => +x.dataset.id).join() === "3,5");
+  t.check("…and Select mode ends when nothing is left ticked", !q("#qcSelBar"));
+  await t.sleep(50);
+  t.check("the top bar shows the new image count", q("#topbarMid").textContent.includes("2 imgs"), q("#topbarMid").textContent);
+
+  skip = [5];
+  q("#qcSelect").click(); q("#qcSelAll").click();
+  t.check("Select all ticks every image in the filter", q("#qcSelCount").textContent === "2 selected");
+  q("#qcDelete").click(); await t.sleep(80);
+  const toastText = qa(".toast").map(x => x.textContent).join(" | ");
+  t.check("an image the server keeps stays, ticked, and the toast says why",
+    qa(".qc-tile").map(x => +x.dataset.id).join() === "5" && tile(5).classList.contains("selected") && toastText.includes("1 kept: assigned to Ana"), toastText);
+  q("#qcSelect").click();
+  t.check("Done selecting leaves Select mode", !q("#qcSelBar") && !q(".qc-check"));
+
+  // ── the editor's 🗑 Delete image
+  IMAGES = [1, 2, 3].map(id => ({ id, filename: `e${id}.png`, width: 100, height: 100, status: "new", annotation_count: 0, split: "" }));
+  await t.go("#/p/1/annotate"); await t.sleep(100);
+  t.check("the editor has 🗑 Delete image", !!q("#edDelete") && q("#edFn").textContent === "e1.png");
+  window.confirm = msg => { asked.push(msg); return false; };
+  asked = [];
+  q("#edDelete").click(); await t.sleep(50);
+  t.check("it asks first, naming the image", asked.length === 1 && asked[0].includes("e1.png") && dels.length === 0, asked);
+  window.confirm = () => true;
+  q("#edDelete").click(); await t.sleep(150);
+  t.check("Yes deletes it and shows the next image", dels.join() === "1" && q("#edFn").textContent === "e2.png" && q("#imgPos").textContent === "1/2",
+    [dels, q("#edFn").textContent, q("#imgPos").textContent]);
+  window.confirm = realConfirm;
+});
+</script>

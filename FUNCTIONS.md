@@ -99,7 +99,7 @@ YAAP/
 │  │  ├─ trainer.py  train_worker.py  ssh_runner.py  remote_train.py   (training, locally or over SSH)
 │  │  ├─ bootstrap.py      Bootstrap: train on human-checked images, label the rest (or fill missing classes)
 │  │  ├─ jobs.py           unified jobs + events, cancel, rollback, safe writes, idle shutdown
-│  │  └─ cleanup.py        Deleting a project and everything it owns
+│  │  └─ cleanup.py        Deleting images, and a project with everything it owns
 │  └─ mcp/                 The agent interface
 │     ├─ tools/            the <!-- count:agent-tools -->33<!-- /count --> tools, as plain functions over the services (no MCP SDK needed to test them):
 │     │                    base.py (envelope, @tool, id checks) · read.py · labeling.py · edits.py
@@ -276,7 +276,8 @@ Per router, only what is not obvious:
   endpoints so FastAPI runs them in worker threads (as `async def` their synchronous work froze every other request); the
   import reads the zip from the upload's temporary file (5 000 images: 391 MiB instead of 1.4 GB). `PATCH` with
   `expect_annotations` first takes SQLite's write lock (a no-op UPDATE), then compares annotation ids, so a background job
-  can't swap predictions between the check and the status change.
+  can't swap predictions between the check and the status change. `DELETE /{iid}` and `POST /delete` (`{"ids": […]}`)
+  go through `cleanup.delete_images()`.
 - **`annotations.py`** — autosave is one `PUT` with the image's **full annotation set**, diffed by uid
   (`services/annotations.save_set`): unchanged annotations keep their ids, only real changes create revisions, and rapid
   autosaves of one annotation are coalesced (600 s window). It sets the image to `labeled` (`new` if the set is empty).
@@ -451,7 +452,11 @@ every class when all have prompts — `default_fill_classes`), adds boxes only f
 - **`quality.py`**, **`feedback.py`**, **`preview.py`** — review flags and priority / validation / the review queue; per-class
   correction statistics from revision history plus typed remarks; JPEG pictures for agents (≤ 1024 px: overlays, contact sheets,
   class crops).
-- **`cleanup.py`** — `delete_project()`: the ORM cascade covers images, classes and versions; this also stops and deletes training
+- **`cleanup.py`** — `delete_images()`: removes the files and thumbnails, the ORM cascade takes annotations, revisions,
+  proposals, scores and team assignments; one `images.deleted` event. Refused (409) while a labeling run (`jobs.busy_with`) or
+  a version build is going on in the project; an image with an open team assignment is skipped (`skipped` with a reason;
+  423 for the single `DELETE`). Built versions keep their own copies. Not an agent tool: a person decides what to delete.
+  `delete_project()`: the ORM cascade covers images, classes and versions; this also stops and deletes training
   jobs and Bootstrap rounds (run folders, logs, registered weights), uploaded weights (the file only if YAAP stored it and no other
   row uses it), and the project folder. Remote SSH folders are left alone.
 - **Team mode** (`services/team/`, `team_app.py`) — §11b.
@@ -945,6 +950,7 @@ All under `/api/projects/{pid}/…`; the GUI uses them too.
 | Endpoint | Purpose |
 |---|---|
 | `PATCH /` | project `guidelines` and `settings` (policy) |
+| `POST /images/delete` | delete many images `{"ids": […]}` → `{deleted, skipped: [{id, reason}]}` |
 | `PATCH /classes/{cid}` | class guidelines (`description`, `prompts`, `min_size_px`, `exemplars`) and `rules` |
 | `GET /images/{iid}/annotations/history`, `POST …/restore` | an annotation's revisions; restore one or a whole image state |
 | `GET /jobs`, `GET /jobs/{id}`, `POST /jobs/{id}/cancel`, `POST /jobs/{id}/rollback` | the unified job list |
@@ -1029,6 +1035,6 @@ function (unlisted ones reject) so the same editor runs against `/team/*` (same 
 
 ## 12. Testing
 
-Two suites, neither needs a GPU, weights, an SSH host or your real `data/`: backend `tests/test_*.py` (pytest, <!-- count:backend-tests -->319<!-- /count --> test
-functions) and frontend `tests/frontend/*.test.html` (headless Chrome, <!-- count:frontend-checks -->373<!-- /count --> checks). **`tools/check.sh` runs everything**
+Two suites, neither needs a GPU, weights, an SSH host or your real `data/`: backend `tests/test_*.py` (pytest, <!-- count:backend-tests -->324<!-- /count --> test
+functions) and frontend `tests/frontend/*.test.html` (headless Chrome, <!-- count:frontend-checks -->393<!-- /count --> checks). **`tools/check.sh` runs everything**
 (lint, frontend scripts, doc counts, both suites; also run by CI).

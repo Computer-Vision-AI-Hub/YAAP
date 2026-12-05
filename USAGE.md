@@ -98,6 +98,13 @@ checks and agents set; **Check labels** recomputes those flags. Tiles show flags
 Per tile: ✎ editor, ✕ send back, ✓ approve, 🗑 erase labels. Clicking a tile opens the review screen at that image (or
 the editor for a `new` / `fix` image).
 
+**Deleting unusable images** (blurry, wrong subject, duplicates): press **☐ Select**, tick tiles (shift-click ticks a run;
+**Select this page** / **Select all** take the whole page or filter), then **🗑 Delete N images…**. In the editor,
+**🗑 Delete image** deletes the one on screen and moves to the next. Deleting is permanent: the file, its thumbnail, its
+annotations and their history go. Dataset versions you already built keep their own copies. It is refused while an
+auto-label, find-all or Bootstrap run or a version build is going on in the project; an image a team member has is kept
+(take it back first). Team members can't delete images.
+
 **Review** (its own rail item) is the queue: it opens the review screen on the first image waiting for a decision and
 walks through `auto`, `labeled` and `ready` images; it is empty-safe (nothing waiting → back to Overview).
 

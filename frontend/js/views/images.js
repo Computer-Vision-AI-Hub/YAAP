@@ -125,6 +125,15 @@ async function viewImages() {
   if (seq !== S.navSeq) return;     // the user went to another view meanwhile
   if (!QC_FILTERS.some(([k]) => k === S.qcFilter)) S.qcFilter = "reviewable";
   if (!S.qcTile) { try { S.qcTile = +localStorage.getItem("yaap.qcTile") || 180; } catch (_) { S.qcTile = 180; } }
+  // Select mode: tick images (shift-click for a run of them), then delete the ticked ones
+  let selecting = false, lastPicked = -1;
+  const sel = new Set();
+  // the images of the current filter, in the grid's order
+  function shownList() {
+    const list = images.filter(im => qcMatch(im, S.qcFilter));
+    if (S.qcByPriority) list.sort((a, b) => (b.review_priority || 0) - (a.review_priority || 0) || a.id - b.id);
+    return list;
+  }
 
   function render() {
     if (!images.length) {
@@ -138,15 +147,15 @@ async function viewImages() {
     }
     const counts = {};
     for (const [k] of QC_FILTERS) counts[k] = images.filter(im => qcMatch(im, k)).length;
-    const list = images.filter(im => qcMatch(im, S.qcFilter));
-    if (S.qcByPriority) list.sort((a, b) => (b.review_priority || 0) - (a.review_priority || 0) || a.id - b.id);
+    const list = shownList();
     const flagged = images.filter(im => (im.review_flags || []).length).length;
     S.qcPage = Math.min(S.qcPage || 0, pageCount(list.length) - 1);
 
     $("#stage").innerHTML = `<div class="stage-pad max-width-none">
       <h1 class="page">Images</h1>
       <p class="sub">Add images, then filter by state, open one to fix a label, approve it, send it back with ✕, or
-        erase its annotations (🗑). To go through what is waiting for a decision, use <a href="#/p/${p.id}/review">Review</a>.</p>
+        erase its annotations (🗑). To remove unusable images, press <b>Select</b>. To go through what is waiting for a
+        decision, use <a href="#/p/${p.id}/review">Review</a>.</p>
       ${dropZoneHtml(false)}
       <div class="row mb-16" id="qcFilters">
         ${QC_FILTERS.map(([k, label]) => `
@@ -155,10 +164,19 @@ async function viewImages() {
         <label class="qr-slider" title="How big the pictures in the grid are">Size
           <input type="range" id="qcTile" min="120" max="320" step="20" value="${S.qcTile}"></label>
         <label class="chk" title="Images with the most doubtful labels first — flags come from Check labels and from agents"><input type="checkbox" id="qcPrio" ${S.qcByPriority ? "checked" : ""}> Most doubtful first</label>
+        <button class="btn small ${selecting ? "primary" : "ghost"}" id="qcSelect" title="Tick images to delete them — shift-click ticks a run">${selecting ? "✓ Done selecting" : "☐ Select"}</button>
         <button class="btn small ghost" id="qcValidate" title="Look for geometry problems, duplicates, low confidence and outliers; flags the images concerned">Check labels${flagged ? ` <span class="mono">${flagged} flagged</span>` : ""}</button>
       </div>
+      ${selecting ? `<div class="row mb-16 sel-bar" id="qcSelBar">
+        <span class="mono" id="qcSelCount">${sel.size} selected</span>
+        <button class="btn small ghost" id="qcSelPage">Select this page</button>
+        <button class="btn small ghost" id="qcSelAll">Select all ${list.length} in “${esc(QC_FILTERS.find(([k]) => k === S.qcFilter)?.[1] || S.qcFilter)}”</button>
+        <button class="btn small ghost" id="qcSelNone" ${sel.size ? "" : "disabled"}>Clear</button>
+        <span class="flex-1"></span>
+        <button class="btn small danger" id="qcDelete" ${sel.size ? "" : "disabled"}>🗑 Delete ${sel.size} image${sel.size === 1 ? "" : "s"}…</button>
+      </div>` : ""}
       <div id="qcPagerTop"></div>
-      <div class="img-grid" id="qcGrid" style="--tile:${S.qcTile}px"></div>
+      <div class="img-grid${selecting ? " selecting" : ""}" id="qcGrid" style="--tile:${S.qcTile}px"></div>
       <div id="qcPagerBot"></div>
     </div>`;
     wireDropZone();
@@ -182,6 +200,13 @@ async function viewImages() {
         toast(`Checked ${r.validated} image(s): ${r.flagged} flagged.`, "ok");
       } catch (e) { err(e); }
     };
+    $("#qcSelect").onclick = () => { selecting = !selecting; sel.clear(); lastPicked = -1; render(); };
+    if (selecting) {
+      $("#qcSelPage").onclick = () => { pageSlice(list, S.qcPage).forEach(im => sel.add(im.id)); render(); };
+      $("#qcSelAll").onclick = () => { list.forEach(im => sel.add(im.id)); render(); };
+      $("#qcSelNone").onclick = () => { sel.clear(); render(); };
+      $("#qcDelete").onclick = deleteSelected;
+    }
     $$("#qcFilters [data-f]").forEach(b => b.onclick = () => {
       S.qcFilter = b.dataset.f; S.qcPage = 0;
       render();
@@ -190,9 +215,10 @@ async function viewImages() {
     const host = $("#qcGrid");
     if (!list.length) { host.innerHTML = `<div class="empty gridcol-1--1">No images in this state.</div>`; return; }
     host.innerHTML = pageSlice(list, S.qcPage).map(im => `
-      <div class="img-tile qc-tile" data-id="${im.id}" title="${esc(im.filename)}${im.review_note ? "\n" + esc(im.review_note) : ""}">
+      <div class="img-tile qc-tile${sel.has(im.id) ? " selected" : ""}" data-id="${im.id}" title="${esc(im.filename)}${im.review_note ? "\n" + esc(im.review_note) : ""}">
         <img loading="lazy" src="${API.thumbUrl(p.id, im.id)}" alt="">
         <span class="st ${im.status}"></span>
+        ${selecting ? `<span class="qc-check">${sel.has(im.id) ? "✓" : ""}</span>` : ""}
         ${im.assigned ? `<span class="tile-member" title="${esc(im.assigned.member)}: ${{ assigned: "working on it", rejected: "sent back for a fix", submitted: "handed over — waiting for your review" }[im.assigned.state]}"><span class="member-dot" style="background:${esc(im.assigned.color)}"></span>${esc(im.assigned.member)}</span>` : ""}
         ${(im.review_flags || []).length || im.review_note ? `<div class="qc-flags">${(im.review_flags || []).map(f =>
           `<span class="flag-chip" title="${esc(FLAG_HELP[f] || f)}">${esc(f.replace(/_/g, " "))}</span>`).join("")}${
@@ -212,6 +238,7 @@ async function viewImages() {
     // already-annotated sections open the image in Quick Review; the ✎ button
     // is the explicit way into the editor from there
     $$(".qc-tile", host).forEach(t => t.onclick = e => {
+      if (selecting) return pick(+t.dataset.id, e.shiftKey);
       if (e.target.closest("button")) return;
       const im = images.find(x => x.id === +t.dataset.id);
       if (REVIEWABLE.includes(im?.status)) startQuickReview(+t.dataset.id, "review");
@@ -242,6 +269,37 @@ async function viewImages() {
       try { im.status = (await API.patchImage(p.id, im.id, { status: next })).status; render(); }
       catch (e) { err(e); }
     });
+  }
+
+  function pick(id, range) {
+    const list = shownList();
+    const i = list.findIndex(im => im.id === id);
+    if (range && lastPicked >= 0) {                     // shift-click: the whole run takes the clicked tile's new state
+      const on = !sel.has(id);
+      for (const im of list.slice(Math.min(i, lastPicked), Math.max(i, lastPicked) + 1)) on ? sel.add(im.id) : sel.delete(im.id);
+    } else sel.has(id) ? sel.delete(id) : sel.add(id);
+    lastPicked = i;
+    render();
+  }
+
+  async function deleteSelected() {
+    const ids = [...sel];
+    const chosen = images.filter(im => sel.has(im.id));
+    const withAnns = chosen.filter(im => im.annotation_count).length;
+    if (!confirm(`Delete ${ids.length} image(s) from this project for good?` +
+                 (withAnns ? ` ${withAnns} of them have annotations, which go too.` : "") +
+                 " This can't be undone. Dataset versions you already built keep their copies.")) return;
+    let r;
+    try { r = await API.deleteImages(p.id, ids); } catch (e) { return err(e); }
+    const gone = new Set(r.deleted);
+    images = images.filter(im => !gone.has(im.id));
+    r.deleted.forEach(id => sel.delete(id));
+    if (!sel.size) { selecting = false; lastPicked = -1; }
+    render();
+    refreshProjectBar();
+    const why = [...new Set(r.skipped.map(s => s.reason))].join("; ");
+    toast(`Deleted ${r.deleted.length} image(s).` + (r.skipped.length ? ` ${r.skipped.length} kept: ${why}.` : ""),
+          r.skipped.length ? "" : "ok", r.skipped.length ? 9000 : 4200);
   }
 
   function openReviewImage(imgId) {

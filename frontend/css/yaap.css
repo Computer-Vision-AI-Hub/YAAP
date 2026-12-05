@@ -338,6 +338,13 @@ label.fld{display:block;font-size:12px;color:var(--muted);margin:12px 0 5px}
 .qc-tile .qc-actions{position:absolute;top:4px;right:4px;display:flex;gap:4px;opacity:0;transition:opacity .12s}
 .qc-tile:hover .qc-actions{opacity:1}
 .qc-tile .qc-actions .btn{padding:4px 7px;font-size:11px;border-radius:6px}
+/* Images → Select: tick images to delete them */
+.img-grid.selecting .qc-actions{display:none}
+.qc-tile .qc-check{position:absolute;top:6px;right:6px;width:20px;height:20px;border-radius:5px;display:grid;place-items:center;
+  background:rgba(0,0,0,.55);border:1.5px solid #cfd6df;color:#111;font-size:13px;font-weight:700}
+.qc-tile.selected{border-color:var(--red);box-shadow:0 0 0 2px var(--red) inset}
+.qc-tile.selected .qc-check{background:var(--red);border-color:var(--red);color:#fff}
+.sel-bar{align-items:center;gap:8px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--panel-2)}
 /* class list */
 .class-row {
   display:flex;

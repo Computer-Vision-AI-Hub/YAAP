@@ -24,7 +24,7 @@ const S = { project: null, images: [], curImage: -1, editor: null, saveTimer: nu
    window.YAAP_MODE in member.js — that file is the one place that says what is different for a member:
      boot()          start the app          home()        the page at #/             view(name)   the function for a page
      topbar(project) the breadcrumb         activeRail(view)  which rail item is lit
-     editor          the annotate page's differences (filterImages, hideApproved, loadFailed, emptyText, showReject, approveText,
+     editor          the annotate page's differences (filterImages, hideApproved, loadFailed, emptyText, showReject, canDelete, approveText,
                      approveTitle, approveLabel(im), doneToast(im), teamNote(im), beforeDone(A)) */
 const MODE = (() => {
   const main = {
@@ -52,6 +52,7 @@ const MODE = (() => {
       loadFailed: e => err(e),
       emptyText: "Upload images first.",
       showReject: true,
+      canDelete: true,              // 🗑 Delete image (a member can't delete main's images)
       approveText: "Approve",
       approveTitle: "Mark this image as QC-approved",
       approveLabel: im => im.status === "approved" ? "✓ Approved" : "✓ Approve",
@@ -173,6 +174,12 @@ async function route() {
   $$(".rail-btn").forEach(b => b.classList.toggle("active", b.dataset.view === MODE.activeRail(view)));
   $("#topbarMid").innerHTML = MODE.topbar(S.project);
   MODE.view(view)();
+}
+
+// the image counts in the top bar, after images were added or deleted on this page
+async function refreshProjectBar() {
+  try { S.project = await API.project(S.project.id); } catch (_) { return; }
+  $("#topbarMid").innerHTML = MODE.topbar(S.project);
 }
 
 /* ── home: projects ───────────────────────────────────────────────── */

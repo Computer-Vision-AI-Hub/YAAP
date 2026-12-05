@@ -54,6 +54,7 @@ test(async t => {
   t.check("the editor walks only images that can still change", q("#imgPos").textContent === "2/3");
   t.check("main's reason is shown at the top", !q("#edTeamNote").hidden && q("#edTeamNote").textContent.includes("USB port is missing"));
   t.check("Done instead of Approve, no Reject", q("#edApprove").textContent === "✓ Done" && !q("#edReject"));
+  t.check("a member can't delete main's images", !q("#edDelete"));
   q("#edApprove").click(); await t.sleep(300);
   t.check("Done sends the image", sent.done.length === 1 && /\/team\/images\/2\/done$/.test(sent.done[0]), sent.done);
   t.check("…and the button offers to take it back", q("#edApprove").textContent === "✓ Sent — take back");

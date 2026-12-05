@@ -3,6 +3,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile
 from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
 from sqlalchemy import update
 from sqlalchemy.orm import Session
 
@@ -10,10 +11,9 @@ from ..config import ALLOWED_IMAGE_EXT
 from ..db import Annotation, ImageAsset, ImageScore, Proposal, get_db
 from ..schemas import ImagePatch
 from ..serializers import review_fields, serialize_image
+from ..services import cleanup, storage
 from ..services import status as status_svc
-from ..services import storage
 from ..services.team import distribute as team_dist
-from ..services.team import locks
 from ..services.team import review as team_review
 from ..web import image_or_404, project_or_404
 
@@ -151,10 +151,23 @@ def patch_image(pid: int, iid: int, body: ImagePatch, db: Session = Depends(get_
 @router.delete("/{iid}")
 def delete_image(pid: int, iid: int, db: Session = Depends(get_db)):
     im = image_or_404(db, pid, iid)
-    held = locks.open_assignment(db, im.id)
-    if held is not None:
-        raise HTTPException(423, f"This image is assigned to {held.member.name} — reclaim it before deleting it.")
-    storage.image_path(pid, im.filename).unlink(missing_ok=True)
-    storage.thumb_path(pid, im.filename).unlink(missing_ok=True)
-    db.delete(im); db.commit()
+    try:
+        r = cleanup.delete_images(db, im.project, [iid])
+    except cleanup.DeleteError as e:
+        raise HTTPException(409, str(e))
+    if r["skipped"]:
+        raise HTTPException(423, f"This image is {r['skipped'][0]['reason']} before deleting it.")
     return {"ok": True}
+
+
+class DeleteMany(BaseModel):
+    ids: list[int] = Field(..., min_length=1, max_length=10000)
+
+
+@router.post("/delete")
+def delete_images(pid: int, body: DeleteMany, db: Session = Depends(get_db)):
+    """Delete many images at once. Images a team member has are skipped, not refused."""
+    try:
+        return cleanup.delete_images(db, project_or_404(db, pid), body.ids)
+    except cleanup.DeleteError as e:
+        raise HTTPException(409, str(e))

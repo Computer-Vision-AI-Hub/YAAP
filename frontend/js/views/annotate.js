@@ -133,6 +133,7 @@ async function viewAnnotate() {
           <input type="checkbox" id="edUnc"> Most uncertain first</label>
         ${E.showReject ? `<button class="btn small" id="edReject" title="Flag this image as needing re-work">✕ Reject</button>` : ""}
         <button class="btn small" id="edApprove" title="${E.approveTitle}">✓ ${E.approveText}</button>
+        ${E.canDelete ? `<button class="btn small ghost" id="edDelete" title="This image is unusable — delete it from the project for good">🗑 Delete image</button>` : ""}
         <button class="btn small ghost" id="edExit" title="Save and exit the annotator">⏏ Exit</button>
       </div>
       <div class="ed-hud" id="edHud">—</div>

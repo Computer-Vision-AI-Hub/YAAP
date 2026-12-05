@@ -82,6 +82,7 @@ const API = {
   // images
   images:      (pid)           => API._j(`/api/projects/${pid}/images`),
   deleteImage: (pid, iid)      => API._j(`/api/projects/${pid}/images/${iid}`, { method: "DELETE" }),
+  deleteImages: (pid, ids)     => API._j(`/api/projects/${pid}/images/delete`, { method: "POST", body: JSON.stringify({ ids }) }),
   patchImage:  (pid, iid, b)   => API._j(`/api/projects/${pid}/images/${iid}`, { method: "PATCH", body: JSON.stringify(b) }),
   imageUrl:    (pid, iid)      => `/api/projects/${pid}/images/${iid}/file`,
   thumbUrl:    (pid, iid)      => `/api/projects/${pid}/images/${iid}/thumb`,

@@ -1,4 +1,4 @@
-/* ── the verdict buttons: Approve (a team member's Done), Reject, Mark empty — and how they look for the image.
+/* ── the verdict buttons: Approve (a team member's Done), Reject, Mark empty, Delete image — and how they look for the image.
    createAnnotateDecisions(A) owns nothing but the buttons: the status lives on the image (S.images[S.curImage]).
    */
 function createAnnotateDecisions(A) {
@@ -79,6 +79,27 @@ function createAnnotateDecisions(A) {
     im.annotation_count = 0; im.status = "approved";
     renderApprove(); renderReject(); renderMarkEmpty(); A.side.renderAnnList();
     toast("Marked as empty — no objects to annotate.", "ok");
+  });
+
+  // an unusable image: delete it for good, then show the next one (or leave when none is left)
+  $("#edDelete") && ($("#edDelete").onclick = async e => {
+    const im = S.images[S.curImage], btn = e.currentTarget;
+    if (btn.disabled) return;
+    if (!confirm(`Delete “${im.filename}” from this project for good, with its ${A.editor.anns.length} annotation(s)? ` +
+                 "This can't be undone. Dataset versions you already built keep their copy.")) return;
+    btn.disabled = true;
+    clearTimeout(S.saveTimer);
+    await A.saver.idle();                        // a save in flight finishes first, so it can't recreate what we delete
+    try { await API.deleteImage(p.id, im.id); }
+    catch (e2) { btn.disabled = false; return err(e2); }
+    A.saver.loaded([]);                          // nothing left to save for it
+    S.images.splice(S.curImage, 1);
+    toast(`Deleted “${im.filename}”.`, "ok");
+    refreshProjectBar();
+    btn.disabled = false;
+    if (!S.images.length) return A.saver.leave("images");
+    S.curImage = Math.min(S.curImage, S.images.length - 1);
+    await A.nav.loadImage();
   });
 
   return { renderApprove, renderReject, renderMarkEmpty,

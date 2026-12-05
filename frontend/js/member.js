@@ -155,6 +155,7 @@ window.YAAP_MODE = {
     loadFailed: () => undefined,               // a 401 already showed the key page
     emptyText: "Nothing left to annotate.",
     showReject: false,
+    canDelete: false,
     approveText: "Done",
     approveTitle: "Send this image to review",
     approveLabel: im => im.status === "approved" ? "✓ Sent — take back" : "✓ Done",
